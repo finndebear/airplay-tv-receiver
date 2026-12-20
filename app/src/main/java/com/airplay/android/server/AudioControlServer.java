@@ -28,34 +28,25 @@ public class AudioControlServer implements Runnable {
      */
     private static final long SECONDS_1900_TO_1970 = 2208988800L;
 
-    private final Object monitor;
-    private DatagramSocket socket;
+    private volatile DatagramSocket socket;
     private int port;
     private int syncCount;
     /** Set by {@link #stop()} so the loop can tell a shutdown apart from a real failure. */
     private volatile boolean stopping;
 
-    public AudioControlServer(Object monitor) {
-        this.monitor = monitor;
+    public void open() throws Exception {
+        socket = new DatagramSocket(new InetSocketAddress(0));
+        port = socket.getLocalPort();
     }
 
     @Override
     public void run() {
         try {
-            long t0 = android.os.SystemClock.elapsedRealtime();
-            socket = new DatagramSocket(new InetSocketAddress(0));
-            port = socket.getLocalPort();
-            Log.i(TAG, "Audio control server listening on port " + port);
-            Log.i("AirPlayPerf", "Audio control socket bound on port " + port + " in "
-                    + (android.os.SystemClock.elapsedRealtime() - t0) + "ms, notifying SETUP");
-
-            synchronized (monitor) {
-                monitor.notifyAll();
-            }
-
+            if (socket == null) open();
             byte[] buf = new byte[1024];
+            DatagramPacket packet = new DatagramPacket(buf, buf.length);
             while (!stopping) {
-                DatagramPacket packet = new DatagramPacket(buf, buf.length);
+                packet.setLength(buf.length);
                 socket.receive(packet);
 
                 int len = packet.getLength();

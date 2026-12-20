@@ -77,6 +77,10 @@ public class AirPlayBonjour {
     }
 
     /** The address senders can actually reach us on: first non-loopback IPv4 of an up interface. */
+    public static String localAddress() {
+        try { return primaryAddress().getHostAddress(); } catch (Exception unavailable) { return null; }
+    }
+
     private static InetAddress primaryAddress() throws Exception {
         for (NetworkInterface intf : Collections.list(NetworkInterface.getNetworkInterfaces())) {
             if (!intf.isUp() || intf.isLoopback()) continue;
@@ -97,8 +101,8 @@ public class AirPlayBonjour {
         airPlayMDNSProps.put("model", "AppleTV2,1");
         airPlayMDNSProps.put("rhd", "5.6.0.0");
         airPlayMDNSProps.put("pw", "false");
-        airPlayMDNSProps.put("pk", "b07727d6f6cd6e08b58ede525ec3cdeaa252ad9f683feb212ef8a205246554e7");
-        airPlayMDNSProps.put("pi", "2e388006-13ba-4041-9a67-25dd4a43d536");
+        airPlayMDNSProps.put("pk", AirPlay.publicKeyHex());
+        airPlayMDNSProps.put("pi", AirPlay.identityId());
         return airPlayMDNSProps;
     }
 
@@ -115,7 +119,7 @@ public class AirPlayBonjour {
     private Map<String, String> airTunesMDNSProps() {
         HashMap<String, String> airTunesMDNSProps = new HashMap<>();
         airTunesMDNSProps.put("ch", "2");
-        airTunesMDNSProps.put("cn", "0,1,2,3");
+        airTunesMDNSProps.put("cn", "3");
         airTunesMDNSProps.put("da", "true");
         airTunesMDNSProps.put("et", "0,3,5");
         airTunesMDNSProps.put("vv", "2");
@@ -132,7 +136,7 @@ public class AirPlayBonjour {
         airTunesMDNSProps.put("sf", "0x4");
         airTunesMDNSProps.put("vs", "220.68");
         airTunesMDNSProps.put("vn", "65537");
-        airTunesMDNSProps.put("pk", "b07727d6f6cd6e08b58ede525ec3cdeaa252ad9f683feb212ef8a205246554e7");
+        airTunesMDNSProps.put("pk", AirPlay.publicKeyHex());
         return airTunesMDNSProps;
     }
 }

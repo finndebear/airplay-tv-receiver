@@ -1,6 +1,9 @@
 package com.airplay.android;
 
 public interface VideoCallbackInterface {
+    default void onVideoStopped() {}
+    default void onAudioStopped() {}
+    default boolean approveSender(String identity, String address) { return true; }
     void onVideo(byte[] video, long ptsUs);
     void onVideoFormat(int width, int height);
     /** @param rtpTime sender's 44100Hz timestamp of these samples, used to line them up with video */

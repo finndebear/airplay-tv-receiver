@@ -34,21 +34,38 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
 
     private FrameLayout root;
     private SurfaceView surfaceView;
-    /** Wallpaper shown while nothing is being mirrored, covering the surface underneath. */
-    private ImageView background;
-    /** Moulding drawn round the mirrored picture, sized to it whenever the geometry changes. */
-    private View mirrorFrame;
+    /** Black idle cover, hidden while video is playing. */
+    private View background;
     private LinearLayout controls;
     private Button btnToggle;
     private TextView statusText;
     private TextView ipText;
     private boolean serverRunning = false;
+    private String pendingApproval;
+    private final android.content.BroadcastReceiver stateReceiver = new android.content.BroadcastReceiver() {
+        @Override public void onReceive(android.content.Context context, Intent intent) {
+            String identity = intent.getStringExtra("identity");
+            if (identity != null && pendingApproval == null) {
+                pendingApproval = identity;
+                new androidx.appcompat.app.AlertDialog.Builder(MainActivity.this).setTitle("Allow sender?")
+                        .setOnCancelListener(dialog -> pendingApproval = null)
+                        .setMessage(intent.getStringExtra("address") + "\nIdentity: " + identity.substring(0, 12)
+                                + "\nAfter allowing, reconnect from the sender.")
+                        .setNegativeButton("Deny", (dialog, which) -> pendingApproval = null)
+                        .setPositiveButton("Allow", (dialog, which) -> {
+                            android.content.SharedPreferences preferences = getSharedPreferences("receiver", MODE_PRIVATE);
+                            java.util.Set<String> trusted = new java.util.HashSet<>(preferences.getStringSet("trusted", java.util.Collections.emptySet()));
+                            trusted.add(identity); preferences.edit().putStringSet("trusted", trusted).apply(); pendingApproval = null;
+                        }).show();
+            }
+            if (videoWidth == 0 && intent.hasExtra("state")) statusText.setText(intent.getStringExtra("state"));
+            displayIpAddress();
+        }
+    };
     /** Set when the user stops the server by hand, so returning to the app does not restart it. */
     private boolean userStopped = false;
     private int videoWidth;
     private int videoHeight;
-    /** Width of one side of the moulding, in pixels. */
-    private int frameWidthPx;
 
     private final Runnable hideControls = new Runnable() {
         @Override
@@ -64,18 +81,18 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
         setContentView(R.layout.activity_main);
 
         root = findViewById(R.id.root);
         surfaceView = findViewById(R.id.surface_view);
         background = findViewById(R.id.background);
-        mirrorFrame = findViewById(R.id.mirror_frame);
         controls = findViewById(R.id.controls);
         btnToggle = findViewById(R.id.btn_toggle);
         statusText = findViewById(R.id.status_text);
         ipText = findViewById(R.id.ip_text);
 
-        frameWidthPx = getResources().getDimensionPixelSize(R.dimen.mirror_frame_width);
 
         surfaceView.getHolder().addCallback(this);
 
@@ -87,8 +104,8 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
                 // Session torn down: back to the wallpaper and the controls
                 videoWidth = 0;
                 videoHeight = 0;
+
                 background.setVisibility(View.VISIBLE);
-                mirrorFrame.setVisibility(View.GONE);
                 controls.removeCallbacks(hideControls);
                 controls.setVisibility(View.VISIBLE);
                 statusText.setText(serverRunning ? getString(R.string.status_running)
@@ -103,11 +120,15 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
             if (firstFrame) {
                 // A mirroring session just began: give the whole screen to the video
                 background.setVisibility(View.GONE);
+
                 scheduleHideControls(0);
             }
         }));
 
         btnToggle.setOnClickListener(v -> toggleServer());
+        findViewById(R.id.btn_settings).setOnClickListener(v -> showSettings());
+        AvSync.setAdjustmentMs(getSharedPreferences("receiver", MODE_PRIVATE).getInt("delay", 0));
+        VideoHolder.setLowLatencyMode(getSharedPreferences("receiver", MODE_PRIVATE).getBoolean("low_latency", true));
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
@@ -117,6 +138,8 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
             }
         }
 
+        ContextCompat.registerReceiver(this, stateReceiver,
+                new android.content.IntentFilter(AirPlayService.ACTION_STATE), ContextCompat.RECEIVER_NOT_EXPORTED);
         displayIpAddress();
     }
 
@@ -151,18 +174,7 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
     }
 
     private String getLocalIpAddress() {
-        try {
-            for (NetworkInterface intf : Collections.list(NetworkInterface.getNetworkInterfaces())) {
-                for (java.net.InetAddress addr : Collections.list(intf.getInetAddresses())) {
-                    if (!addr.isLoopbackAddress() && addr instanceof Inet4Address) {
-                        return addr.getHostAddress();
-                    }
-                }
-            }
-        } catch (Exception e) {
-            Log.e(TAG, "Error getting IP", e);
-        }
-        return null;
+        return com.github.serezhka.jap2lib.AirPlayBonjour.localAddress();
     }
 
     /**
@@ -177,23 +189,12 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
     private void applyVideoAspectRatio() {
         if (videoWidth <= 0 || videoHeight <= 0) return;
 
-        int inset = 2 * frameWidthPx;
-        int containerWidth = root.getWidth() - inset;
-        int containerHeight = root.getHeight() - inset;
+        int containerWidth = root.getWidth();
+        int containerHeight = root.getHeight();
         if (containerWidth <= 0 || containerHeight <= 0) return;
 
-        float videoAspect = (float) videoWidth / videoHeight;
-        float containerAspect = (float) containerWidth / containerHeight;
-
-        int width;
-        int height;
-        if (videoAspect > containerAspect) {
-            width = containerWidth;
-            height = Math.round(containerWidth / videoAspect);
-        } else {
-            height = containerHeight;
-            width = Math.round(containerHeight * videoAspect);
-        }
+        int[] size = VideoGeometry.fit(videoWidth, videoHeight, containerWidth, containerHeight);
+        int width = size[0], height = size[1];
 
         FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) surfaceView.getLayoutParams();
         if (params.width != width || params.height != height) {
@@ -204,21 +205,13 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
                     + width + "x" + height);
         }
 
-        FrameLayout.LayoutParams frameParams =
-                (FrameLayout.LayoutParams) mirrorFrame.getLayoutParams();
-        int frameWidth = width + 2 * frameWidthPx;
-        int frameHeight = height + 2 * frameWidthPx;
-        if (frameParams.width != frameWidth || frameParams.height != frameHeight) {
-            frameParams.width = frameWidth;
-            frameParams.height = frameHeight;
-            mirrorFrame.setLayoutParams(frameParams);
-        }
-        mirrorFrame.setVisibility(View.GONE);
+
     }
 
     /** Brings the overlay back, then hides it again after a while. */
     private void revealControls() {
         controls.setVisibility(View.VISIBLE);
+        btnToggle.requestFocus();
         scheduleHideControls(CONTROLS_TIMEOUT_MS);
     }
 
@@ -229,6 +222,8 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getKeyCode() == KeyEvent.KEYCODE_VOLUME_UP || event.getKeyCode() == KeyEvent.KEYCODE_VOLUME_DOWN
+                || event.getKeyCode() == KeyEvent.KEYCODE_VOLUME_MUTE) return super.dispatchKeyEvent(event);
         // Any remote key press brings the status/stop overlay back
         if (event.getAction() == KeyEvent.ACTION_DOWN && controls.getVisibility() != View.VISIBLE) {
             revealControls();
@@ -248,6 +243,48 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
         return super.onTouchEvent(event);
     }
 
+    private void showSettings() {
+        android.content.SharedPreferences preferences = getSharedPreferences("receiver", MODE_PRIVATE);
+        android.widget.LinearLayout form = new android.widget.LinearLayout(this);
+        form.setOrientation(android.widget.LinearLayout.VERTICAL);
+        form.setPadding(32, 16, 32, 16);
+        android.widget.EditText name = new android.widget.EditText(this);
+        name.setHint("Receiver name"); name.setSingleLine();
+        name.setText(preferences.getString("name", AirPlayService.resolveServiceName(this)));
+        android.widget.EditText delay = new android.widget.EditText(this);
+        delay.setHint("Video offset in audio/video sync mode (-500 to 500 ms)");
+        delay.setInputType(android.text.InputType.TYPE_CLASS_NUMBER | android.text.InputType.TYPE_NUMBER_FLAG_SIGNED);
+        delay.setText(String.valueOf(preferences.getInt("delay", 0)));
+        android.widget.CheckBox approval = new android.widget.CheckBox(this);
+        approval.setText("Approve unfamiliar senders on this TV");
+        approval.setChecked(preferences.getBoolean("approval", false));
+        android.widget.CheckBox lowLatency = new android.widget.CheckBox(this);
+        lowLatency.setText("Minimum delay for screen control (disable for movie lip-sync)");
+        lowLatency.setChecked(preferences.getBoolean("low_latency", true));
+        form.addView(name); form.addView(lowLatency); form.addView(delay); form.addView(approval);
+        new androidx.appcompat.app.AlertDialog.Builder(this).setTitle("Receiver settings")
+                .setView(form).setNegativeButton("Cancel", null)
+                .setNeutralButton("Diagnostics", (d, w) -> {
+                    String details = VideoHolder.diagnostics();
+                    new androidx.appcompat.app.AlertDialog.Builder(this).setTitle("Receiver diagnostics")
+                            .setMessage(details).setPositiveButton("Close", null)
+                            .setNeutralButton("Copy", (dialog, which) -> {
+                                android.content.ClipboardManager clipboard = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Receiver diagnostics", details));
+                            }).show();
+                }).setPositiveButton("Save", (dialog, which) -> {
+                    int milliseconds;
+                    try { milliseconds = Integer.parseInt(delay.getText().toString()); }
+                    catch (NumberFormatException invalid) { milliseconds = 0; }
+                    milliseconds = Math.max(-500, Math.min(500, milliseconds));
+                    boolean rename = !name.getText().toString().trim().equals(AirPlayService.resolveServiceName(this));
+                    preferences.edit().putBoolean("low_latency", lowLatency.isChecked()).putBoolean("approval", approval.isChecked()).putString("name", name.getText().toString().trim()).putInt("delay", milliseconds).apply();
+                    AvSync.setAdjustmentMs(milliseconds);
+                    VideoHolder.setLowLatencyMode(lowLatency.isChecked());
+                    if (rename) { stopServer(); startServer(); }
+                }).show();
+    }
+
     private void toggleServer() {
         if (!serverRunning) {
             userStopped = false;
@@ -260,15 +297,11 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
 
     private void startServer() {
         Intent intent = new Intent(this, AirPlayService.class);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(intent);
-        } else {
-            startService(intent);
-        }
+        startForegroundService(intent);
 
         serverRunning = true;
         btnToggle.setText(R.string.btn_stop);
-        statusText.setText(R.string.status_running);
+        statusText.setText("Starting…");
         displayIpAddress();
     }
 
@@ -283,8 +316,8 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
         btnToggle.setText(R.string.btn_start);
         statusText.setText(R.string.status_idle);
         controls.setVisibility(View.VISIBLE);
+
         background.setVisibility(View.VISIBLE);
-        mirrorFrame.setVisibility(View.GONE);
     }
 
     @Override
@@ -308,6 +341,7 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        unregisterReceiver(stateReceiver);
         VideoHolder.setVideoSizeListener(null);
         controls.removeCallbacks(hideControls);
     }

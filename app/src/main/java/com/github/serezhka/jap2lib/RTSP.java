@@ -28,7 +28,6 @@ class RTSP {
     MediaStreamInfo getMediaStreamInfo(InputStream rtspSetupPayload) throws Exception {
         NSDictionary rtspSetup = (NSDictionary) BinaryPropertyListParser.parse(rtspSetupPayload);
 
-        log.debug("Binary property list parsed:\n{}", rtspSetup.toXMLPropertyList());
 
         if (rtspSetup.containsKey("streams")) {
             // assume one stream info per RTSP SETUP request
@@ -69,9 +68,6 @@ class RTSP {
                         } else if (shkObj instanceof com.dd.plist.NSObject) {
                             shk = (byte[]) ((com.dd.plist.NSObject) shkObj).toJavaObject();
                         }
-                        if (shk != null) {
-                            log.info("Audio shk: " + Utils.bytesToHex(shk));
-                        }
                     } else {
                         log.warn("No shk in audio stream plist!");
                     }
@@ -89,12 +85,10 @@ class RTSP {
 
         if (request.containsKey("ekey")) {
             encryptedAESKey = (byte[]) request.get("ekey").toJavaObject();
-            log.info("Encrypted AES key: " + Utils.bytesToHex(encryptedAESKey));
         }
 
         if (request.containsKey("eiv")) {
             eiv = (byte[]) request.get("eiv").toJavaObject();
-            log.info("AES eiv: " + Utils.bytesToHex(eiv));
         }
     }
 

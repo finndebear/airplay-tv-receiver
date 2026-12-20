@@ -21,6 +21,15 @@ public class AvSyncTest {
     }
 
     @Test
+    public void fortyEightKilohertzUsesNegotiatedClock() {
+        try {
+            AvSync.setAudioRate(48000);
+            AvSync.onAudioSync(1000, 5_000_000);
+            assertEquals(6_000_000, AvSync.senderUsForRtp(49000));
+        } finally { AvSync.setAudioRate(44100); }
+    }
+
+    @Test
     public void nothingIsClaimedBeforeTheFirstSyncPacket() {
         assertEquals(AvSync.NO_TIME, AvSync.senderUsForRtp(12345));
         assertEquals(AvSync.NO_TIME, AvSync.localNanosForSenderUs(12345));

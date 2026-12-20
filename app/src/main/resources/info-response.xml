@@ -6,17 +6,17 @@
         <array>
             <dict>
                 <key>audioInputFormats</key>
-                <integer>67108860</integer>
+                <integer>6694109184</integer>
                 <key>audioOutputFormats</key>
-                <integer>67108860</integer>
+                <integer>6694109184</integer>
                 <key>type</key>
                 <integer>100</integer>
             </dict>
             <dict>
                 <key>audioInputFormats</key>
-                <integer>67108860</integer>
+                <integer>6694109184</integer>
                 <key>audioOutputFormats</key>
-                <integer>67108860</integer>
+                <integer>6694109184</integer>
                 <key>type</key>
                 <integer>101</integer>
             </dict>
@@ -56,7 +56,7 @@
                 <key>overscanned</key>
                 <false/>
                 <key>refreshRate</key>
-                <integer>60</integer>
+                <real>0.016666666666666666</real>
                 <key>rotation</key>
                 <false/>
                 <key>uuid</key>

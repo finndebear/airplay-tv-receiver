@@ -5,46 +5,18 @@
     android:layout_height="match_parent"
     android:background="#000000">
 
-    <!-- Clean pitch-black backdrop (no picture wall showing around video) -->
-    <ImageView
-        android:id="@+id/wall"
-        android:layout_width="match_parent"
-        android:layout_height="match_parent"
-        android:scaleType="centerCrop"
-        android:src="#000000"
-        android:contentDescription="@null" />
-
     <SurfaceView
         android:id="@+id/surface_view"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:layout_gravity="center" />
 
-    <!--
-      Moulding round the picture. MainActivity sizes it to the letterboxed video plus the width of
-      the frame on each side; the middle of the drawable is transparent, so the video is untouched.
-    -->
+    <!-- Opaque black idle cover hides the previous session's surface. -->
     <View
-        android:id="@+id/mirror_frame"
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_gravity="center"
-        android:background="@drawable/mirror_frame"
-        android:visibility="gone" />
-
-    <!--
-      Idle wallpaper, the same picture as the wall above. It sits over the SurfaceView on purpose:
-      the surface keeps the last frame of the session that just ended, and covering it is what
-      hides that. MainActivity takes it away once frames arrive, which uncovers the surface and
-      leaves the copy underneath showing round the edges.
-    -->
-    <ImageView
         android:id="@+id/background"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:scaleType="centerCrop"
-        android:src="@drawable/bg_startup"
-        android:contentDescription="@null" />
+        android:background="#000000" />
 
     <LinearLayout
         android:id="@+id/controls"
@@ -80,6 +52,14 @@
             android:layout_gravity="center_horizontal"
             android:layout_marginTop="8dp"
             android:text="@string/btn_start"
+            android:textAllCaps="false" />
+
+        <Button
+            android:id="@+id/btn_settings"
+            android:layout_width="200dp"
+            android:layout_height="48dp"
+            android:layout_gravity="center_horizontal"
+            android:text="@string/btn_settings"
             android:textAllCaps="false" />
 
         <TextView

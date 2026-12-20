@@ -10,13 +10,11 @@ public class AirPlayServer {
 
     private final AirPlayBonjour airPlayBonjour;
     private final RtspControlServer controlServer;
-    private final String serverName;
     private final int airPlayPort;
     private final int airTunesPort;
 
     public AirPlayServer(String serverName, String deviceId, int airPlayPort, int airTunesPort,
                          VideoCallbackInterface callback) {
-        this.serverName = serverName;
         this.airPlayPort = airPlayPort;
         this.airTunesPort = airTunesPort;
         this.airPlayBonjour = new AirPlayBonjour(serverName, deviceId);
@@ -25,9 +23,13 @@ public class AirPlayServer {
 
     public void start() throws Exception {
         Log.i(TAG, "Starting AirPlay Bonjour...");
-        airPlayBonjour.start(airPlayPort, airTunesPort);
-        Log.i(TAG, "Starting RTSP control server on port " + airTunesPort + "...");
-        controlServer.start();
+        try {
+            controlServer.start();
+            airPlayBonjour.start(airPlayPort, airTunesPort);
+        } catch (Exception | LinkageError e) {
+            stop();
+            throw e;
+        }
     }
 
     public void stop() {

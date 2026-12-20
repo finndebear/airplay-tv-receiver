@@ -14,6 +14,8 @@ public class AirPlay {
     private final FairPlay fairplay;
     private final RTSP rtsp;
 
+    private byte[] cachedAesKey;
+
     private FairPlayVideoDecryptor fairPlayVideoDecryptor;
     private FairPlayAudioDecryptor fairPlayAudioDecryptor;
 
@@ -27,6 +29,12 @@ public class AirPlay {
      * Builds the shared Ed25519 identity keypair up front. Call it once at startup, off the
      * connection path, so the first sender does not wait ~0.5s for it mid-handshake.
      */
+    public static void initializeIdentity(java.io.File directory, String name) throws Exception {
+        Pairing.initialize(directory, name);
+    }
+    public static String publicKeyHex() { return Pairing.publicKeyHex(); }
+    public static String identityId() { return Pairing.identityId(); }
+
     public static void prewarmCrypto() {
         Pairing.prewarm();
     }
@@ -62,6 +70,8 @@ public class AirPlay {
     /**
      * Pair was verified successfully
      */
+    public String senderIdentity() { return pairing.senderIdentity(); }
+
     public boolean isPairVerified() {
         return pairing.isPairVerified();
     }
@@ -91,6 +101,9 @@ public class AirPlay {
      */
     public void rtspSetupEncryption(InputStream in) throws Exception {
         rtsp.setup(in);
+        cachedAesKey = null;
+        fairPlayAudioDecryptor = null;
+        fairPlayVideoDecryptor = null;
     }
 
     /**
@@ -111,8 +124,9 @@ public class AirPlay {
         rtsp.setupAudio(out, audioDataPort, audioControlPort);
     }
 
-    public byte[] getFairPlayAesKey() {
-        return fairplay.decryptAesKey(rtsp.getEncryptedAESKey());
+    public synchronized byte[] getFairPlayAesKey() {
+        if (cachedAesKey == null) cachedAesKey = fairplay.decryptAesKey(rtsp.getEncryptedAESKey());
+        return cachedAesKey;
     }
 
     public byte[] getShk() {

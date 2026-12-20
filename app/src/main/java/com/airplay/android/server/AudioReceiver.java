@@ -15,22 +15,43 @@ import java.util.Arrays;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
-/**
- * Audio receiver following AirPlayServer-master reference:
- * - RTP receive + decrypt + AAC decode on receiver thread
- * - PCM pushed to queue, AudioTrack drains from queue on separate thread
- * - Ring buffer for sequence-based reorder (64 slots)
- * - no_resend=1: immediate playback, no waiting for retransmits
- * - Keepalive filtering: 16-byte magic {0x00,0x68,0x34,0x00}
- */
+/** Receives UDP without blocking on the codec; reorders encrypted access units before AAC decode. */
 public class AudioReceiver implements Runnable {
     private static final String TAG = "AudioReceiver";
-    private static final int BUFFER_SIZE = 64;
+    private static final java.util.concurrent.atomic.AtomicReference<AudioReceiver> CURRENT =
+            new java.util.concurrent.atomic.AtomicReference<>();
+    private volatile long receivedAudioPackets, encodedDrops, pcmDrops, sequenceGaps, decodeErrors, decryptErrors, duplicatePackets;
+    private volatile long decodeTotalNs, decodeMaxNs, lastPacketNs;
+    private volatile long lastUniquePacketNs, maxArrivalGapNs, maxShortArrivalGapNs, arrivalGapsOver60Ms;
+    private volatile long concealedPackets;
+    public static void dump(java.io.PrintWriter out) {
+        AudioReceiver receiver = CURRENT.get();
+        out.println("audio_receiver_present=" + (receiver != null));
+        if (receiver == null) return;
+        synchronized (receiver) {
+            out.println("audio_received_packets=" + receiver.receivedAudioPackets);
+            out.println("audio_sample_rate=" + receiver.sampleRate);
+            out.println("audio_channels=" + receiver.channels);
+            out.println("audio_duplicate_packets=" + (receiver.duplicatePackets + receiver.receiveDuplicates));
+            out.println("audio_decrypt_errors=" + receiver.decryptErrors);
+            out.println("audio_max_arrival_gap_ms=" + receiver.maxArrivalGapNs / 1_000_000L);
+            out.println("audio_max_arrival_gap_below_500ms=" + receiver.maxShortArrivalGapNs / 1_000_000L);
+            out.println("audio_arrival_gaps_over_60ms=" + receiver.arrivalGapsOver60Ms);
+            out.println("audio_encoded_pending=" + receiver.encodedQueue.size());
+            out.println("audio_pcm_pending=" + receiver.pcmQueue.size());
+            out.println("audio_encoded_drops=" + receiver.encodedDrops);
+            out.println("audio_pcm_drops=" + receiver.pcmDrops);
+            out.println("audio_sequence_gaps=" + receiver.sequenceGaps);
+            out.println("audio_concealed_packets=" + receiver.concealedPackets);
+            out.println("audio_decoded_packets=" + receiver.decodedFrameCount);
+            out.println("audio_decode_errors=" + receiver.decodeErrors);
+            out.println("audio_decode_mean_ns=" + (receiver.decodedFrameCount == 0 ? 0 : receiver.decodeTotalNs / receiver.decodedFrameCount));
+            out.println("audio_decode_max_ns=" + receiver.decodeMaxNs);
+            out.println("audio_last_packet_age_ms=" + (receiver.lastPacketNs == 0 ? -1 : (System.nanoTime()-receiver.lastPacketNs)/1000000));
+        }
+    }
+
     private static final int QUEUE_MAX_FRAMES = 20; // Reference: AUDIO_QUEUE_MAX_FRAMES
-    /** AAC-ELD packet length used by AirPlay mirroring, in samples per channel. */
-    private static final int SAMPLES_PER_PACKET = 480;
-    /** Same thing in bytes of stereo 16 bit PCM. */
-    private static final int SILENCE_BYTES = SAMPLES_PER_PACKET * 2 * 2;
     /** RTP payload type of an audio packet. */
     private static final int TYPE_AUDIO = 0x60;
     /** A retransmitted packet, which arrives with the original one wrapped behind a four byte head. */
@@ -38,95 +59,95 @@ public class AudioReceiver implements Runnable {
 
     private final AirPlay airPlay;
     private final VideoCallbackInterface callback;
-    private final Object monitor;
     private final int sampleRate;
     private final int channels;
     private final boolean isAacEld;
-    private DatagramSocket socket;
+    private volatile DatagramSocket socket;
     private int port;
     private MediaCodec decoder;
     private boolean decoderStarted = false;
     private Thread playbackThread;
+    private final Object playbackLock = new Object();
+    private final RtpPacketHistory packetHistory = new RtpPacketHistory();
+    private volatile long receiveDuplicates;
+    private Thread decodeThread;
+    private volatile int generation;
+    private final ArrayBlockingQueue<EncodedFrame> encodedQueue = new ArrayBlockingQueue<>(32);
+    private static final class EncodedFrame {
+        final byte[] bytes; final long rtp; final int sequence, generation;
+        EncodedFrame(byte[] bytes, long rtp, int sequence, int generation) {
+            this.bytes=bytes; this.rtp=rtp; this.sequence=sequence; this.generation=generation;
+        }
+    }
     /** Set by {@link #stop()} so the loops can tell a shutdown apart from a real failure. */
     private volatile boolean stopping;
 
     // PCM playback queue (decouples receive/decode from playback)
     private final ArrayBlockingQueue<PcmFrame> pcmQueue = new ArrayBlockingQueue<>(QUEUE_MAX_FRAMES);
 
-    // Ring buffer for reorder (like reference raop_buffer)
-    private final PcmFrame[] pcmBuffer = new PcmFrame[BUFFER_SIZE];
-    private final int[] seqNumbers = new int[BUFFER_SIZE];
-    private final boolean[] slotAvailable = new boolean[BUFFER_SIZE];
-    private int firstSeq = -1;
-    private int lastSeq = -1;
-    private boolean bufferEmpty = true;
-    /** Timestamp of the last sample handed to playback, used to stamp inserted silence. */
-    private long lastPushedRtp;
-    /** Packets turned away before the decoder, counted only so the log can say how many. */
-    private int duplicateCount;
     private int otherTypeCount;
 
     /** Decoded samples together with the sender's RTP timestamp of the packet they came from. */
     private static final class PcmFrame {
         final byte[] pcm;
         final long rtpTime;
-
-        PcmFrame(byte[] pcm, long rtpTime) {
+        final int generation;
+        PcmFrame(byte[] pcm, long rtpTime, int generation) {
             this.pcm = pcm;
             this.rtpTime = rtpTime;
+            this.generation = generation;
         }
     }
 
-    public AudioReceiver(AirPlay airPlay, VideoCallbackInterface callback, Object monitor,
+    public AudioReceiver(AirPlay airPlay, VideoCallbackInterface callback,
                          int sampleRate, int channels, boolean isAacEld) {
         this.airPlay = airPlay;
         this.callback = callback;
-        this.monitor = monitor;
         this.sampleRate = sampleRate;
         this.channels = channels;
         this.isAacEld = isAacEld;
     }
 
+    public void open() throws Exception {
+        socket = new DatagramSocket(new InetSocketAddress(0));
+        port = socket.getLocalPort();
+        if (isAacEld) {
+            initAacEldDecoder();
+            if (!decoderStarted) { stop(); throw new IllegalStateException("AAC-ELD decoder unavailable"); }
+        }
+        CURRENT.set(this);
+    }
+
     @Override
     public void run() {
         try {
-            long t0 = android.os.SystemClock.elapsedRealtime();
-            socket = new DatagramSocket(new InetSocketAddress(0));
-            port = socket.getLocalPort();
-            Log.i(TAG, "Audio receiver listening on port " + port);
-            Log.i("AirPlayPerf", "Audio data socket bound on port " + port + " in "
-                    + (android.os.SystemClock.elapsedRealtime() - t0) + "ms, notifying SETUP");
-
-            synchronized (monitor) {
-                monitor.notifyAll();
-            }
-
-            if (isAacEld) {
-                initAacEldDecoder();
-            }
-
+            if (socket == null) open();
             // Start playback thread (drains pcmQueue → AudioTrack)
             playbackThread = new Thread(this::playbackLoop, "AudioPlayback");
             playbackThread.setDaemon(true);
             playbackThread.start();
+            decodeThread = new Thread(this::decodeLoop, "AudioDecode");
+            decodeThread.start();
 
             Log.i(TAG, "Audio using AES-128-CBC (per AirplayServer reference)");
 
             byte[] buf = new byte[4096];
             int packetCount = 0;
+            DatagramPacket packet = new DatagramPacket(buf, buf.length);
             while (!stopping) {
-                DatagramPacket packet = new DatagramPacket(buf, buf.length);
+                packet.setLength(buf.length);
                 socket.receive(packet);
 
                 int pktLen = packet.getLength();
                 if (pktLen <= 12) continue;
 
                 packetCount++;
-                byte[] data = Arrays.copyOf(packet.getData(), pktLen);
+                byte[] data = packet.getData();
 
                 // Everything on this port gets decrypted and handed to the AAC decoder, so what
                 // is not audio has to be turned away here: a stray packet decrypts to noise and
                 // the decoder carries that noise into the frames around it.
+                if ((data[0] & 0xFF) != 0x80) continue;
                 int payloadType = data[1] & 0x7F;
                 int rtp = 0;
                 if (payloadType == TYPE_RESEND) {
@@ -153,44 +174,39 @@ public class AudioReceiver implements Runnable {
                     continue;
                 }
 
-                // AAC-ELD carries state from one frame into the next, so decoding a packet twice
-                // does not merely waste the work: it corrupts the frames on either side of it.
-                // The ring buffer below would discard the copy, but only after the damage is done.
-                if (alreadySeen(seqnum)) {
-                    duplicateCount++;
-                    if (duplicateCount % 500 == 0) {
-                        Log.i(TAG, "Skipped " + duplicateCount + " duplicates of " + packetCount
-                                + " packets, last seq=" + seqnum + ", type=" + payloadType);
-                    }
-                    continue;
-                }
-
                 try {
                     // Strip RTP header
+                    receivedAudioPackets++;
+                    lastPacketNs = System.nanoTime();
+                    int packetGeneration = generation;
+                    // AirPlay commonly sends three exact UDP copies. CBC resets per packet,
+                    // so filtering copies here avoids decrypting/queueing the same AAC three times.
+                    if (!packetHistory.markNew(seqnum, rtpTime, packetGeneration)) {
+                        receiveDuplicates++;
+                        continue;
+                    }
+                    long arrivalNs = System.nanoTime();
+                    if (lastUniquePacketNs != 0) {
+                        long gap = arrivalNs - lastUniquePacketNs;
+                        maxArrivalGapNs = Math.max(maxArrivalGapNs, gap);
+                        if (gap < 500_000_000L) maxShortArrivalGapNs = Math.max(maxShortArrivalGapNs, gap);
+                        if (gap > 60_000_000L) arrivalGapsOver60Ms++;
+                    }
+                    lastUniquePacketNs = arrivalNs;
                     byte[] audioPayload = Arrays.copyOfRange(data, rtp + 12, pktLen);
 
                     // AES-128-CBC decrypt (per-packet reset)
                     try {
                         airPlay.decryptAudio(audioPayload, audioPayload.length);
                     } catch (Exception e) {
-                        if (packetCount <= 3) Log.w(TAG, "Decrypt error: " + e.getMessage());
+                        decryptErrors++;
+                        if (packetCount <= 3) Log.w(TAG, "Audio decryption failed");
+                        continue;
                     }
 
-                    if (audioPayload.length > 4 && isAacEld && decoderStarted) {
-                        if (packetCount <= 3) {
-                            Log.i(TAG, "Pkt[" + packetCount + "] seq=" + seqnum +
-                                " len=" + audioPayload.length +
-                                " hex=" + bytesToHex(audioPayload, Math.min(16, audioPayload.length)));
-                        }
-
-                        // Decode AAC-ELD → PCM
-                        byte[] pcm = decodeAacEld(audioPayload);
-                        if (pcm != null) {
-                            // Enqueue to ring buffer, dequeue in order to pcmQueue
-                            enqueueAndDequeue(seqnum, new PcmFrame(pcm, rtpTime));
-                        }
-                    } else if (!isAacEld && audioPayload.length > 4) {
-                        pushToPlaybackQueue(new PcmFrame(audioPayload, rtpTime));
+                    if (audioPayload.length > 4) {
+                        EncodedFrame frame = new EncodedFrame(audioPayload, rtpTime, seqnum, packetGeneration);
+                        if (!encodedQueue.offer(frame)) { encodedDrops++; encodedQueue.poll(); encodedQueue.offer(frame); }
                     }
 
                     if (packetCount <= 3 || packetCount % 500 == 0) {
@@ -208,7 +224,12 @@ public class AudioReceiver implements Runnable {
             // go back: MediaCodec instances are a device wide resource, and a session that keeps
             // hold of one leaves fewer for the next.
             stopping = true;
+            CURRENT.compareAndSet(this, null);
             if (playbackThread != null) playbackThread.interrupt();
+            if (decodeThread != null) {
+                decodeThread.interrupt();
+                try { decodeThread.join(1000); } catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+            }
             if (decoder != null) {
                 try {
                     if (decoderStarted) decoder.stop();
@@ -229,16 +250,30 @@ public class AudioReceiver implements Runnable {
      * thread would not budge it; closing the socket underneath is what wakes it, and the flag is
      * what tells it the exception that follows was asked for.
      */
-    public void stop() {
+    public synchronized void flush() {
+        generation++;
+        encodedQueue.clear();
+        pcmQueue.clear();
+        if (decoderStarted) decoder.flush();
+        synchronized (playbackLock) {
+            com.airplay.android.VideoHolder.releaseAudio();
+            com.airplay.android.AvSync.reset();
+        }
+    }
+
+    public synchronized void stop() {
         stopping = true;
+        CURRENT.compareAndSet(this, null);
         if (socket != null) socket.close();
         if (playbackThread != null) playbackThread.interrupt();
+        synchronized (playbackLock) { /* Drain any callback before its AudioTrack is released. */ }
     }
 
     /**
      * Playback thread: drains pcmQueue and writes to AudioTrack via callback
      */
     private void playbackLoop() {
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO);
         Log.i(TAG, "Playback thread started");
         while (!stopping && !Thread.currentThread().isInterrupted()) {
             try {
@@ -247,7 +282,7 @@ public class AudioReceiver implements Runnable {
                 // ends must not be handed on, or it would build the playback path back up
                 // moments after it was torn down
                 if (frame != null && !stopping) {
-                    callback.onAudio(frame.pcm, frame.rtpTime);
+                    deliverPcm(frame);
                 }
             } catch (InterruptedException e) {
                 break;
@@ -256,82 +291,79 @@ public class AudioReceiver implements Runnable {
         Log.i(TAG, "Playback thread stopped");
     }
 
+    private void deliverPcm(PcmFrame frame) {
+        synchronized (playbackLock) {
+            if (!stopping && frame.generation == generation) callback.onAudio(frame.pcm, frame.rtpTime);
+        }
+    }
+
     /**
      * Push PCM to playback queue (non-blocking, drops oldest if full like reference)
      */
     private void pushToPlaybackQueue(PcmFrame frame) {
         if (!pcmQueue.offer(frame)) {
             // Queue full - drop oldest frame (like reference AUDIO_QUEUE_MAX_FRAMES limit)
+            pcmDrops++;
             pcmQueue.poll();
             pcmQueue.offer(frame);
         }
     }
 
-    /**
-     * True if this sequence number has already been through the decoder, whether it has been
-     * handed to playback or is still sitting in the ring buffer waiting its turn.
-     */
-    private boolean alreadySeen(int seqnum) {
-        if (bufferEmpty) return false;
-        if (seqCmp(seqnum, firstSeq) < 0) return true;
-        int idx = seqnum % BUFFER_SIZE;
-        return slotAvailable[idx] && seqNumbers[idx] == seqnum;
-    }
-
-    /**
-     * Ring buffer enqueue + in-order dequeue (reference: raop_buffer.c)
-     * no_resend=1: always advance, play silence for gaps
-     */
-    private void enqueueAndDequeue(int seqnum, PcmFrame frame) {
-        if (bufferEmpty) {
-            firstSeq = seqnum;
-            lastSeq = seqnum;
-            bufferEmpty = false;
-        }
-
-        // Drop old packets
-        if (seqCmp(seqnum, firstSeq) < 0) return;
-
-        // Flush if jumped too far
-        if (seqCmp(seqnum, firstSeq + BUFFER_SIZE) >= 0) {
-            flushBuffer(seqnum);
-        }
-
-        // Store in ring buffer
-        int idx = seqnum % BUFFER_SIZE;
-        seqNumbers[idx] = seqnum;
-        pcmBuffer[idx] = frame;
-        slotAvailable[idx] = true;
-
-        if (seqCmp(seqnum, lastSeq) > 0) lastSeq = seqnum;
-
-        // Dequeue consecutive available frames (no_resend=1: always advance)
-        while (!bufferEmpty && seqCmp(firstSeq, lastSeq) <= 0) {
-            int fidx = firstSeq % BUFFER_SIZE;
-            if (slotAvailable[fidx]) {
-                pushToPlaybackQueue(pcmBuffer[fidx]);
-                lastPushedRtp = pcmBuffer[fidx].rtpTime;
-                slotAvailable[fidx] = false;
-                pcmBuffer[fidx] = null;
-            } else {
-                // Missing packet - push silence (like reference: memset(entry->audio_buffer, 0, ...)).
-                // It still has to carry a timestamp, otherwise the gap would shift every later
-                // sample against the picture; every packet is exactly SAMPLES_PER_PACKET long.
-                lastPushedRtp += SAMPLES_PER_PACKET;
-                pushToPlaybackQueue(new PcmFrame(new byte[SILENCE_BYTES], lastPushedRtp));
+    private void decodeLoop() {
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO);
+        java.util.Map<Integer, EncodedFrame> pending = new java.util.HashMap<>();
+        int expected = -1, currentGeneration = generation;
+        long gapSince = 0;
+        try {
+            while (!stopping) {
+                EncodedFrame incoming = encodedQueue.poll(10, TimeUnit.MILLISECONDS);
+                synchronized (this) {
+                    if (currentGeneration != generation) {
+                        pending.clear(); expected = -1; gapSince = 0; currentGeneration = generation;
+                    }
+                    if (incoming != null && incoming.generation == generation) {
+                        if (expected < 0) expected = incoming.sequence;
+                        if (seqCmp(incoming.sequence, expected) >= 0) {
+                            if (pending.putIfAbsent(incoming.sequence, incoming) != null) duplicatePackets++;
+                        } else duplicatePackets++;
+                    }
+                    if (!pending.isEmpty() && !pending.containsKey(expected)) {
+                        if (gapSince == 0) gapSince = System.nanoTime();
+                        if (System.nanoTime() - gapSince >= 20_000_000L || pending.size() >= 16) {
+                            int closest = -1, distance = 65536;
+                            for (int sequence : pending.keySet()) {
+                                int delta = (sequence - expected) & 65535;
+                                if (delta < distance) { closest = sequence; distance = delta; }
+                            }
+                            sequenceGaps += (closest - expected) & 65535;
+                            concealGap(distance, pending.get(closest).rtp);
+                            expected = closest; gapSince = 0;
+                        }
+                    }
+                    EncodedFrame frame;
+                    while ((frame = pending.remove(expected)) != null) {
+                        expected = (expected + 1) & 65535; gapSince = 0;
+                        long begin = System.nanoTime();
+                        PcmFrame pcm = decodeAacEld(frame.bytes, frame.rtp);
+                        long elapsed = System.nanoTime()-begin;
+                        decodeTotalNs += elapsed; decodeMaxNs = Math.max(decodeMaxNs, elapsed);
+                        if (pcm != null) pushToPlaybackQueue(pcm);
+                    }
+                }
             }
-            firstSeq++;
-        }
+        } catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
     }
 
-    private void flushBuffer(int nextSeq) {
-        for (int i = 0; i < BUFFER_SIZE; i++) {
-            slotAvailable[i] = false;
-            pcmBuffer[i] = null;
+    /** Preserve short missing intervals without turning sender-suppressed silence into a backlog. */
+    void concealGap(int packets, long nextRtp) {
+        if (packets <= 0 || packets > 16) return;
+        int count = Math.min(packets, Math.max(0, pcmQueue.remainingCapacity() - 1));
+        if (count == 0) return;
+        byte[] silence = new byte[480 * channels * 2];
+        for (int before = count; before > 0; before--) {
+            pcmQueue.offer(new PcmFrame(silence, (nextRtp - before * 480L) & 0xffffffffL, generation));
+            concealedPackets++;
         }
-        firstSeq = nextSeq;
-        lastSeq = nextSeq - 1;
-        bufferEmpty = true;
     }
 
     /**
@@ -357,7 +389,14 @@ public class AudioReceiver implements Runnable {
             format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 2048);
 
             // Reference: raop_buffer.c AAC-ELD CSD
-            byte[] csd = new byte[]{(byte)0xF8, (byte)0xE8, (byte)0x50, (byte)0x00};
+            int index;
+            switch (sampleRate) {
+                case 48000: index = 3; break; case 44100: index = 4; break;
+                case 24000: index = 6; break; case 16000: index = 8; break;
+                default: throw new IllegalArgumentException("Unsupported AAC-ELD sample rate");
+            }
+            int asc = (31 << 27) | (7 << 21) | (index << 17) | (channels << 13) | (1 << 12);
+            byte[] csd = ByteBuffer.allocate(4).putInt(asc).array();
             format.setByteBuffer("csd-0", ByteBuffer.wrap(csd));
 
             decoder.configure(format, null, null, 0);
@@ -367,12 +406,16 @@ public class AudioReceiver implements Runnable {
         } catch (Exception e) {
             Log.e(TAG, "Failed to init AAC-ELD decoder", e);
             decoderStarted = false;
+            if (decoder != null) {
+                try { decoder.release(); } catch (Exception ignored) { }
+                decoder = null;
+            }
         }
     }
 
     private int decodedFrameCount = 0;
 
-    private byte[] decodeAacEld(byte[] aacData) {
+    private synchronized PcmFrame decodeAacEld(byte[] aacData, long rtpTime) {
         try {
             int inputIndex = decoder.dequeueInputBuffer(10000);
             if (inputIndex >= 0) {
@@ -380,7 +423,7 @@ public class AudioReceiver implements Runnable {
                 if (inputBuffer != null) {
                     inputBuffer.clear();
                     inputBuffer.put(aacData);
-                    decoder.queueInputBuffer(inputIndex, 0, aacData.length, 0, 0);
+                    decoder.queueInputBuffer(inputIndex, 0, aacData.length, rtpTime, 0);
                 }
             } else {
                 Log.w(TAG, "No input buffer available");
@@ -396,6 +439,8 @@ public class AudioReceiver implements Runnable {
                     byte[] pcm = null;
                     if (outputBuffer != null && bufferInfo.size > 0) {
                         pcm = new byte[bufferInfo.size];
+                        outputBuffer.position(bufferInfo.offset);
+                        outputBuffer.limit(bufferInfo.offset + bufferInfo.size);
                         outputBuffer.get(pcm);
                         decodedFrameCount++;
                         if (decodedFrameCount <= 3 || decodedFrameCount % 500 == 0) {
@@ -403,12 +448,13 @@ public class AudioReceiver implements Runnable {
                         }
                     }
                     decoder.releaseOutputBuffer(outputIndex, false);
-                    return pcm;
+                    return pcm == null ? null : new PcmFrame(pcm, bufferInfo.presentationTimeUs, generation);
                 } else if (outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     Log.i(TAG, "Output format: " + decoder.getOutputFormat());
                 }
-            } while (outputIndex >= 0);
+            } while (outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED);
         } catch (Exception e) {
+            decodeErrors++;
             Log.e(TAG, "Decode error", e);
         }
         return null;

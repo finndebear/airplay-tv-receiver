@@ -47,29 +47,29 @@ class OmgHax {
             for (int j = 0; j < 9; j++) {
                 int base = 0x80 - 0x10 * j;
 
-                buffer[0x0] = (byte) (message_table_index(base + 0x0)[buffer[0x0] & 0xFF] ^ message_key[mode][base + 0x0]);
-                buffer[0x4] = (byte) (message_table_index(base + 0x4)[buffer[0x4] & 0xFF] ^ message_key[mode][base + 0x4]);
-                buffer[0x8] = (byte) (message_table_index(base + 0x8)[buffer[0x8] & 0xFF] ^ message_key[mode][base + 0x8]);
-                buffer[0xc] = (byte) (message_table_index(base + 0xc)[buffer[0xc] & 0xFF] ^ message_key[mode][base + 0xc]);
+                buffer[0x0] = (byte) (table_s2[((97 * (base + 0x0) % 144) << 8) + (buffer[0x0] & 0xFF)] ^ message_key[mode][base + 0x0]);
+                buffer[0x4] = (byte) (table_s2[((97 * (base + 0x4) % 144) << 8) + (buffer[0x4] & 0xFF)] ^ message_key[mode][base + 0x4]);
+                buffer[0x8] = (byte) (table_s2[((97 * (base + 0x8) % 144) << 8) + (buffer[0x8] & 0xFF)] ^ message_key[mode][base + 0x8]);
+                buffer[0xc] = (byte) (table_s2[((97 * (base + 0xc) % 144) << 8) + (buffer[0xc] & 0xFF)] ^ message_key[mode][base + 0xc]);
 
                 tmp = buffer[0x0d];
-                buffer[0xd] = (byte) (message_table_index(base + 0xd)[buffer[0x9] & 0xFF] ^ message_key[mode][base + 0xd]);
-                buffer[0x9] = (byte) (message_table_index(base + 0x9)[buffer[0x5] & 0xFF] ^ message_key[mode][base + 0x9]);
-                buffer[0x5] = (byte) (message_table_index(base + 0x5)[buffer[0x1] & 0xFF] ^ message_key[mode][base + 0x5]);
-                buffer[0x1] = (byte) (message_table_index(base + 0x1)[tmp & 0xFF] ^ message_key[mode][base + 0x1]);
+                buffer[0xd] = (byte) (table_s2[((97 * (base + 0xd) % 144) << 8) + (buffer[0x9] & 0xFF)] ^ message_key[mode][base + 0xd]);
+                buffer[0x9] = (byte) (table_s2[((97 * (base + 0x9) % 144) << 8) + (buffer[0x5] & 0xFF)] ^ message_key[mode][base + 0x9]);
+                buffer[0x5] = (byte) (table_s2[((97 * (base + 0x5) % 144) << 8) + (buffer[0x1] & 0xFF)] ^ message_key[mode][base + 0x5]);
+                buffer[0x1] = (byte) (table_s2[((97 * (base + 0x1) % 144) << 8) + (tmp & 0xFF)] ^ message_key[mode][base + 0x1]);
 
                 tmp = buffer[0x02];
-                buffer[0x2] = (byte) (message_table_index(base + 0x2)[buffer[0xa] & 0xFF] ^ message_key[mode][base + 0x2]);
-                buffer[0xa] = (byte) (message_table_index(base + 0xa)[tmp & 0xFF] ^ message_key[mode][base + 0xa]);
+                buffer[0x2] = (byte) (table_s2[((97 * (base + 0x2) % 144) << 8) + (buffer[0xa] & 0xFF)] ^ message_key[mode][base + 0x2]);
+                buffer[0xa] = (byte) (table_s2[((97 * (base + 0xa) % 144) << 8) + (tmp & 0xFF)] ^ message_key[mode][base + 0xa]);
                 tmp = buffer[0x06];
-                buffer[0x6] = (byte) (message_table_index(base + 0x6)[buffer[0xe] & 0xFF] ^ message_key[mode][base + 0x6]);
-                buffer[0xe] = (byte) (message_table_index(base + 0xe)[tmp & 0xFF] ^ message_key[mode][base + 0xe]);
+                buffer[0x6] = (byte) (table_s2[((97 * (base + 0x6) % 144) << 8) + (buffer[0xe] & 0xFF)] ^ message_key[mode][base + 0x6]);
+                buffer[0xe] = (byte) (table_s2[((97 * (base + 0xe) % 144) << 8) + (tmp & 0xFF)] ^ message_key[mode][base + 0xe]);
 
                 tmp = buffer[0x3];
-                buffer[0x3] = (byte) (message_table_index(base + 0x3)[buffer[0x7] & 0xFF] ^ message_key[mode][base + 0x3]);
-                buffer[0x7] = (byte) (message_table_index(base + 0x7)[buffer[0xb] & 0xFF] ^ message_key[mode][base + 0x7]);
-                buffer[0xb] = (byte) (message_table_index(base + 0xb)[buffer[0xf] & 0xFF] ^ message_key[mode][base + 0xb]);
-                buffer[0xf] = (byte) (message_table_index(base + 0xf)[tmp & 0xFF] ^ message_key[mode][base + 0xf]);
+                buffer[0x3] = (byte) (table_s2[((97 * (base + 0x3) % 144) << 8) + (buffer[0x7] & 0xFF)] ^ message_key[mode][base + 0x3]);
+                buffer[0x7] = (byte) (table_s2[((97 * (base + 0x7) % 144) << 8) + (buffer[0xb] & 0xFF)] ^ message_key[mode][base + 0x7]);
+                buffer[0xb] = (byte) (table_s2[((97 * (base + 0xb) % 144) << 8) + (buffer[0xf] & 0xFF)] ^ message_key[mode][base + 0xb]);
+                buffer[0xf] = (byte) (table_s2[((97 * (base + 0xf) % 144) << 8) + (tmp & 0xFF)] ^ message_key[mode][base + 0xf]);
 
                 // Now we must replace the entire buffer with 4 words that we read and xor together
 
@@ -164,16 +164,16 @@ class OmgHax {
             // H
             key_schedule[round][0] = key_data[0];
             // I
-            byte[] table1 = table_index(ti);
-            byte[] table2 = table_index(ti + 1);
-            byte[] table3 = table_index(ti + 2);
-            byte[] table4 = table_index(ti + 3);
+            int table1 = ((31 * (ti + 0)) % 0x28) << 8;
+            int table2 = ((31 * (ti + 1)) % 0x28) << 8;
+            int table3 = ((31 * (ti + 2)) % 0x28) << 8;
+            int table4 = ((31 * (ti + 3)) % 0x28) << 8;
             ti += 4;
 
-            buffer[0] ^= table1[buffer[0x0d] & 0xFF] ^ index_mangle[round];
-            buffer[1] ^= table2[buffer[0x0e] & 0xFF];
-            buffer[2] ^= table3[buffer[0x0f] & 0xFF];
-            buffer[3] ^= table4[buffer[0x0c] & 0xFF];
+            buffer[0] ^= table_s1[table1 + (buffer[0x0d] & 0xFF)] ^ index_mangle[round];
+            buffer[1] ^= table_s1[table2 + (buffer[0x0e] & 0xFF)];
+            buffer[2] ^= table_s1[table3 + (buffer[0x0f] & 0xFF)];
+            buffer[3] ^= table_s1[table4 + (buffer[0x0c] & 0xFF)];
 
             key_data[0] = wrap.getInt(0);
 
@@ -339,13 +339,7 @@ class OmgHax {
         }
     }
 
-    private byte[] table_index(int i) {
-        return Arrays.copyOfRange(table_s1, ((31 * i) % 0x28) << 8, table_s1.length);
-    }
 
-    private byte[] message_table_index(int i) {
-        return Arrays.copyOfRange(table_s2, (97 * i % 144) << 8, table_s2.length);
-    }
 
     private void permute_block_1(byte[] block) {
         block[0] = table_s3[block[0] & 0xff];
@@ -373,33 +367,30 @@ class OmgHax {
         block[15] = table_s3[0xb00 + (tmp & 0xff)];
     }
 
-    private byte[] permute_table_2(int i) {
-        return Arrays.copyOfRange(table_s4, ((71 * i) % 144) << 8, table_s4.length);
-    }
 
     private void permute_block_2(byte[] block, int round) {
-        block[0] = permute_table_2(round * 16 + 0)[(block[0] & 0xff)];
-        block[4] = permute_table_2(round * 16 + 4)[(block[4] & 0xff)];
-        block[8] = permute_table_2(round * 16 + 8)[(block[8] & 0xff)];
-        block[12] = permute_table_2(round * 16 + 12)[(block[12] & 0xff)];
+        block[0] = table_s4[(((71 * (round * 16 + 0)) % 144) << 8) + (block[0] & 0xff)];
+        block[4] = table_s4[(((71 * (round * 16 + 4)) % 144) << 8) + (block[4] & 0xff)];
+        block[8] = table_s4[(((71 * (round * 16 + 8)) % 144) << 8) + (block[8] & 0xff)];
+        block[12] = table_s4[(((71 * (round * 16 + 12)) % 144) << 8) + (block[12] & 0xff)];
 
         byte tmp = block[13];
-        block[13] = permute_table_2(round * 16 + 13)[(block[9] & 0xff)];
-        block[9] = permute_table_2(round * 16 + 9)[(block[5] & 0xff)];
-        block[5] = permute_table_2(round * 16 + 5)[(block[1] & 0xff)];
-        block[1] = permute_table_2(round * 16 + 1)[(tmp & 0xff)];
+        block[13] = table_s4[(((71 * (round * 16 + 13)) % 144) << 8) + (block[9] & 0xff)];
+        block[9] = table_s4[(((71 * (round * 16 + 9)) % 144) << 8) + (block[5] & 0xff)];
+        block[5] = table_s4[(((71 * (round * 16 + 5)) % 144) << 8) + (block[1] & 0xff)];
+        block[1] = table_s4[(((71 * (round * 16 + 1)) % 144) << 8) + (tmp & 0xff)];
 
         tmp = block[2];
-        block[2] = permute_table_2(round * 16 + 2)[(block[10] & 0xff)];
-        block[10] = permute_table_2(round * 16 + 10)[(tmp & 0xff)];
+        block[2] = table_s4[(((71 * (round * 16 + 2)) % 144) << 8) + (block[10] & 0xff)];
+        block[10] = table_s4[(((71 * (round * 16 + 10)) % 144) << 8) + (tmp & 0xff)];
         tmp = block[6];
-        block[6] = permute_table_2(round * 16 + 6)[(block[14] & 0xff)];
-        block[14] = permute_table_2(round * 16 + 14)[(tmp & 0xff)];
+        block[6] = table_s4[(((71 * (round * 16 + 6)) % 144) << 8) + (block[14] & 0xff)];
+        block[14] = table_s4[(((71 * (round * 16 + 14)) % 144) << 8) + (tmp & 0xff)];
 
         tmp = block[3];
-        block[3] = permute_table_2(round * 16 + 3)[(block[7] & 0xff)];
-        block[7] = permute_table_2(round * 16 + 7)[(block[11] & 0xff)];
-        block[11] = permute_table_2(round * 16 + 11)[(block[15] & 0xff)];
-        block[15] = permute_table_2(round * 16 + 15)[(tmp & 0xff)];
+        block[3] = table_s4[(((71 * (round * 16 + 3)) % 144) << 8) + (block[7] & 0xff)];
+        block[7] = table_s4[(((71 * (round * 16 + 7)) % 144) << 8) + (block[11] & 0xff)];
+        block[11] = table_s4[(((71 * (round * 16 + 11)) % 144) << 8) + (block[15] & 0xff)];
+        block[15] = table_s4[(((71 * (round * 16 + 15)) % 144) << 8) + (tmp & 0xff)];
     }
 }

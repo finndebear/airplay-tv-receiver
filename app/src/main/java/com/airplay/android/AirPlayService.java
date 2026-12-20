@@ -49,14 +49,50 @@ public class AirPlayService extends Service {
     private static final ExecutorService LIFECYCLE = Executors.newSingleThreadExecutor();
     private static AirPlayServer sServer;
 
+    public static final String ACTION_STATE = "com.airplay.android.STATE";
+    private android.net.ConnectivityManager connectivity;
+    private volatile boolean destroyed;
+    private final android.net.ConnectivityManager.NetworkCallback networkCallback =
+            new android.net.ConnectivityManager.NetworkCallback() {
+                @Override public void onAvailable(android.net.Network network) { restartForNetwork(); }
+                @Override public void onLost(android.net.Network network) { restartForNetwork(); }
+                @Override public void onLinkPropertiesChanged(android.net.Network network,
+                        android.net.LinkProperties properties) { restartForNetwork(); }
+            };
+    private String lastAddress;
+
+    private void restartForNetwork() {
+        LIFECYCLE.submit(() -> {
+            if (destroyed) return;
+            String address = com.github.serezhka.jap2lib.AirPlayBonjour.localAddress();
+            if (java.util.Objects.equals(address, lastAddress)) return;
+            lastAddress = address;
+            stopServer();
+            if (address != null) startServer(resolveServiceName(this), resolveDeviceId(this));
+            else reportState("No local network");
+        });
+    }
+
+    private void reportState(String state) {
+        sendBroadcast(new Intent(ACTION_STATE).setPackage(getPackageName()).putExtra("state", state));
+    }
+
     private WifiManager.MulticastLock multicastLock;
     private WifiManager.WifiLock wifiLock;
-    private PowerManager.WakeLock wakeLock;
+    private boolean videoActive, audioActive;
+    private synchronized void mediaState(boolean video, boolean active) {
+        if (video) videoActive = active; else audioActive = active;
+        if (wifiLock == null) return;
+        if (videoActive || audioActive) { if (!wifiLock.isHeld()) wifiLock.acquire(); }
+        else if (wifiLock.isHeld()) wifiLock.release();
+    }
 
     @Override
     public void onCreate() {
         super.onCreate();
         createNotificationChannel();
+        connectivity = (android.net.ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+        if (connectivity != null) connectivity.registerDefaultNetworkCallback(networkCallback);
     }
 
     @Override
@@ -65,6 +101,7 @@ public class AirPlayService extends Service {
         String deviceId = resolveDeviceId(this);
         startForeground(NOTIFICATION_ID, buildNotification(serverName + " · starting"));
 
+        lastAddress = com.github.serezhka.jap2lib.AirPlayBonjour.localAddress();
         acquireLocks();
         LIFECYCLE.submit(() -> startServer(serverName, deviceId));
         return START_NOT_STICKY;
@@ -79,6 +116,8 @@ public class AirPlayService extends Service {
      * leave it empty usually still carry the Bluetooth name, and the model is the last resort.
      */
     static String resolveServiceName(Context context) {
+        String custom = context.getSharedPreferences("receiver", MODE_PRIVATE).getString("name", "");
+        if (!custom.trim().isEmpty()) return custom.trim();
         String deviceName = Settings.Global.getString(
                 context.getContentResolver(), Settings.Global.DEVICE_NAME);
         if (TextUtils.isEmpty(deviceName)) {
@@ -120,6 +159,7 @@ public class AirPlayService extends Service {
 
     /** Runs on {@link #LIFECYCLE}. */
     private void startServer(String serverName, String deviceId) {
+        if (destroyed) return;
         if (sServer != null) {
             Log.i(TAG, "Server already running, ignoring duplicate start");
             return;
@@ -129,17 +169,19 @@ public class AirPlayService extends Service {
             // sender is still finding us, so the ~0.5s it costs the first time is not spent
             // mid-handshake. The generator is shared and guarded, so a connection arriving before
             // this finishes simply waits on the same one-time build rather than starting a second.
-            new Thread(AirPlay::prewarmCrypto, "airplay-crypto-prewarm").start();
+            AirPlay.initializeIdentity(getFilesDir(), serverName);
 
             AirPlayServer server = new AirPlayServer(serverName, deviceId, 7000, 5000, new VideoCallback());
             server.start();
+            if (destroyed) { server.stop(); return; }
             sServer = server;
             Log.i(TAG, "AirPlay server started as '" + serverName + "' (id " + deviceId + ")");
             updateNotification(serverName + " · ready");
-        } catch (Exception e) {
+            reportState("Ready");
+        } catch (Exception | LinkageError e) {
             Log.e(TAG, "Failed to start AirPlay server", e);
             updateNotification("Failed to start, will retry on next launch");
-            stopSelf();
+            reportState("Unable to start receiver; check network and retry");
         }
     }
 
@@ -152,6 +194,7 @@ public class AirPlayService extends Service {
     }
 
     private void acquireLocks() {
+        if (multicastLock != null) return;
         WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
         if (wifi != null) {
             // mDNS is multicast: without this lock the Wi-Fi stack drops the packets
@@ -161,25 +204,16 @@ public class AirPlayService extends Service {
 
             wifiLock = wifi.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "airplay_wifi");
             wifiLock.setReferenceCounted(false);
-            wifiLock.acquire();
         }
 
-        PowerManager power = (PowerManager) getSystemService(Context.POWER_SERVICE);
-        if (power != null) {
-            wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "airplay:receiver");
-            wakeLock.setReferenceCounted(false);
-            wakeLock.acquire();
-        }
         Log.i(TAG, "Locks acquired (multicast/wifi/wake)");
     }
 
-    private void releaseLocks() {
+    private synchronized void releaseLocks() {
         if (multicastLock != null && multicastLock.isHeld()) multicastLock.release();
         if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
-        if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         multicastLock = null;
         wifiLock = null;
-        wakeLock = null;
     }
 
     /**
@@ -195,9 +229,18 @@ public class AirPlayService extends Service {
     @Override
     public void onDestroy() {
         super.onDestroy();
+        destroyed = true;
+        if (connectivity != null) connectivity.unregisterNetworkCallback(networkCallback);
         LIFECYCLE.submit(AirPlayService::stopServer);
         releaseLocks();
         Log.i(TAG, "AirPlay service destroyed");
+    }
+
+    @Override
+    protected void dump(java.io.FileDescriptor fd, java.io.PrintWriter writer, String[] args) {
+        VideoHolder.dump(writer);
+        VideoHolder.dumpAudio(writer);
+        com.airplay.android.server.AudioReceiver.dump(writer);
     }
 
     @Override
@@ -220,12 +263,7 @@ public class AirPlayService extends Service {
     }
 
     private Notification buildNotification(String text) {
-        Notification.Builder builder;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            builder = new Notification.Builder(this, CHANNEL_ID);
-        } else {
-            builder = new Notification.Builder(this);
-        }
+        Notification.Builder builder = new Notification.Builder(this, CHANNEL_ID);
         Intent open = new Intent(this, MainActivity.class);
         PendingIntent contentIntent = PendingIntent.getActivity(this, 0, open,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
@@ -238,7 +276,18 @@ public class AirPlayService extends Service {
                 .build();
     }
 
-    private static class VideoCallback implements VideoCallbackInterface {
+    private class VideoCallback implements VideoCallbackInterface {
+        @Override public void onVideoStopped() { mediaState(true, false); }
+        @Override public void onAudioStopped() { mediaState(false, false); }
+        @Override public boolean approveSender(String identity, String address) {
+            android.content.SharedPreferences preferences = getSharedPreferences("receiver", MODE_PRIVATE);
+            if (!preferences.getBoolean("approval", false)) return true;
+            if (identity == null) return false;
+            if (preferences.getStringSet("trusted", java.util.Collections.emptySet()).contains(identity)) return true;
+            sendBroadcast(new Intent(ACTION_STATE).setPackage(getPackageName())
+                    .putExtra("identity", identity).putExtra("address", address));
+            return false;
+        }
         @Override
         public void onVideo(byte[] video, long ptsUs) {
             VideoHolder.onVideoData(video, ptsUs);
@@ -247,6 +296,7 @@ public class AirPlayService extends Service {
         @Override
         public void onVideoFormat(int width, int height) {
             Log.i("AirPlayService", "Video format: " + width + "x" + height);
+            mediaState(true, true);
             VideoHolder.onVideoFormat(width, height);
         }
 
@@ -257,7 +307,8 @@ public class AirPlayService extends Service {
 
         @Override
         public void onAudioFormat(int sampleRate, int channels) {
-            Log.i("AirPlayService", "Audio format: " + sampleRate + "Hz " + channels + "ch");
+            mediaState(false, true);
+            VideoHolder.setAudioFormat(sampleRate, channels);
         }
 
         @Override

@@ -41,6 +41,34 @@ class Pairing {
      */
     private static volatile KeyPair serverKeyPair;
 
+    private static String receiverName = "AirPlay Receiver";
+
+    static synchronized void initialize(java.io.File directory, String name) throws Exception {
+        receiverName = name;
+        if (serverKeyPair != null) return;
+        java.io.File identity = new java.io.File(directory, "airplay-identity");
+        if (identity.exists()) {
+            try (java.io.DataInputStream in = new java.io.DataInputStream(new java.io.FileInputStream(identity))) {
+                byte[] privateBytes = new byte[in.readUnsignedShort()]; in.readFully(privateBytes);
+                byte[] publicBytes = new byte[in.readUnsignedShort()]; in.readFully(publicBytes);
+                serverKeyPair = new KeyPair(new EdDSAPublicKey(new java.security.spec.X509EncodedKeySpec(publicBytes)),
+                        new net.i2p.crypto.eddsa.EdDSAPrivateKey(new java.security.spec.PKCS8EncodedKeySpec(privateBytes)));
+            }
+        } else {
+            KeyPair generated = new KeyPairGenerator().generateKeyPair();
+            java.io.File temporary = new java.io.File(directory, "airplay-identity.tmp");
+            try (java.io.DataOutputStream out = new java.io.DataOutputStream(new java.io.FileOutputStream(temporary))) {
+                byte[] priv = generated.getPrivate().getEncoded(), pub = generated.getPublic().getEncoded();
+                out.writeShort(priv.length); out.write(priv); out.writeShort(pub.length); out.write(pub);
+            }
+            if (!temporary.renameTo(identity)) throw new IOException("Could not save receiver identity");
+            serverKeyPair = generated;
+        }
+    }
+
+    static String publicKeyHex() { return Utils.bytesToHex(((EdDSAPublicKey) serverKeyPair().getPublic()).getAbyte()); }
+    static String identityId() { return java.util.UUID.nameUUIDFromBytes(serverKeyPair().getPublic().getEncoded()).toString(); }
+
     private final KeyPair keyPair;
 
     private byte[] edTheirs;
@@ -75,7 +103,12 @@ class Pairing {
 
     void info(OutputStream out) throws Exception {
         URL response = Pairing.class.getResource("/info-response.xml");
-        NSObject serverInfo = PropertyListParser.parse(response.openStream());
+        com.dd.plist.NSDictionary serverInfo;
+        try (InputStream input = response.openStream()) {
+            serverInfo = (com.dd.plist.NSDictionary) PropertyListParser.parse(input);
+        }
+        serverInfo.put("name", receiverName);
+        serverInfo.put("pi", identityId());
         BinaryPropertyListWriter.write(out, serverInfo);
     }
 
@@ -85,18 +118,24 @@ class Pairing {
 
     @SuppressWarnings("ResultOfMethodCallIgnored")
     void pairVerify(InputStream request, OutputStream response) throws NoSuchAlgorithmException, NoSuchPaddingException, InvalidAlgorithmParameterException, InvalidKeyException, SignatureException, BadPaddingException, IllegalBlockSizeException, IOException {
-        int flag = request.read();
-        request.skip(3);
-        if (flag > 0) {
-            request.read(ecdhTheirs = new byte[32]);
-            request.read(edTheirs = new byte[32]);
+        // Authentication belongs to one completed handshake, not to the TCP connection.
+        // Invalidate it before even parsing a retry, including a truncated or failed retry.
+        pairVerified = false;
+        java.io.DataInputStream input = new java.io.DataInputStream(request);
+        int flag = input.readUnsignedByte();
+        byte[] reserved = new byte[3];
+        input.readFully(reserved);
+        if (flag == 1) {
+            ecdhSecret = null;
+            ecdhOurs = null;
+            input.readFully(ecdhTheirs = new byte[32]);
+            input.readFully(edTheirs = new byte[32]);
 
             Curve25519 curve25519 = Curve25519.getInstance(Curve25519.BEST);
             Curve25519KeyPair curve25519KeyPair = curve25519.generateKeyPair();
 
             ecdhOurs = curve25519KeyPair.getPublicKey();
             ecdhSecret = curve25519.calculateAgreement(ecdhTheirs, curve25519KeyPair.getPrivateKey());
-            log.info("Shared secret: " + Utils.bytesToHex(ecdhSecret));
 
             Cipher aesCtr128Encrypt = initCipher();
 
@@ -116,8 +155,11 @@ class Pairing {
 
             response.write(responseContent);
         } else {
+            if (flag != 0 || ecdhSecret == null || ecdhOurs == null || ecdhTheirs == null || edTheirs == null) {
+                throw new IOException("Pair verification has no matching first phase");
+            }
             byte[] signature = new byte[64];
-            request.read(signature);
+            input.readFully(signature);
 
             Cipher aesCtr128Encrypt = initCipher();
 
@@ -137,6 +179,8 @@ class Pairing {
             log.info("Pair verified: " + pairVerified);
         }
     }
+
+    String senderIdentity() { return pairVerified && edTheirs != null ? Utils.bytesToHex(edTheirs) : null; }
 
     boolean isPairVerified() {
         return pairVerified;

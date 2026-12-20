@@ -11,6 +11,8 @@ class FairPlayAudioDecryptor {
     private final byte[] aesIV;
     private final byte[] eaesKey;
     private final Cipher aesCbcDecrypt;
+    private final SecretKeySpec keySpec;
+    private final IvParameterSpec ivSpec;
 
     FairPlayAudioDecryptor(byte[] aesKey, byte[] aesIV, byte[] sharedSecret) throws Exception {
         this.aesIV = aesIV;
@@ -20,12 +22,14 @@ class FairPlayAudioDecryptor {
         sha512Digest.update(sharedSecret);
         eaesKey = Arrays.copyOfRange(sha512Digest.digest(), 0, 16);
 
+        keySpec = new SecretKeySpec(eaesKey, "AES");
+        ivSpec = new IvParameterSpec(aesIV);
         aesCbcDecrypt = Cipher.getInstance("AES/CBC/NoPadding");
     }
 
     void decrypt(byte[] audio, int audioLength) throws Exception {
         // Reference C++ creates new context per packet - reset cipher each time
-        aesCbcDecrypt.init(Cipher.DECRYPT_MODE, new SecretKeySpec(eaesKey, "AES"), new IvParameterSpec(aesIV));
+        aesCbcDecrypt.init(Cipher.DECRYPT_MODE, keySpec, ivSpec);
         aesCbcDecrypt.update(audio, 0, audioLength / 16 * 16, audio, 0);
     }
 }

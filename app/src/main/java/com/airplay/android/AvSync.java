@@ -26,7 +26,10 @@ public final class AvSync {
 
     public static final long NO_TIME = Long.MIN_VALUE;
 
-    private static final long AUDIO_RATE = 44100;
+    private static volatile long AUDIO_RATE = 44100;
+    public static void setAudioRate(int rate) { reset(); AUDIO_RATE = rate; }
+    private static volatile long adjustmentNs;
+    public static void setAdjustmentMs(int milliseconds) { adjustmentNs = Math.max(-500, Math.min(500, milliseconds)) * 1_000_000L; }
     /**
      * Beyond this the video and audio timestamps cannot plausibly be describing the same instant,
      * which means they are not on the same clock after all. Such a reading is ignored rather than
@@ -118,7 +121,7 @@ public final class AvSync {
             return NO_TIME;
         }
 
-        long due = clock.x + skewUs * 1000L;
+        long due = clock.x + skewUs * 1000L + adjustmentNs;
         if (now - sLastLogNs > LOG_INTERVAL_NS) {
             sLastLogNs = now;
             Log.i(TAG, "Holding video " + ((due - now) / 1_000_000L) + "ms to match audio");

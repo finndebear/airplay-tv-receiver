@@ -55,6 +55,8 @@ public class RtspControlServer {
     private final int airPlayPort;
     private final int airTunesPort;
     private final VideoCallbackInterface callback;
+    private io.netty.channel.Channel listener;
+    private volatile RtspHandler owner;
     private EventLoopGroup bossGroup;
     private EventLoopGroup workerGroup;
 
@@ -84,8 +86,11 @@ public class RtspControlServer {
     }
 
     public void start() throws Exception {
+        io.netty.util.internal.logging.InternalLoggerFactory.setDefaultFactory(
+                io.netty.util.internal.logging.JdkLoggerFactory.INSTANCE);
+        java.util.logging.Logger.getLogger("").setLevel(java.util.logging.Level.WARNING);
         bossGroup = new NioEventLoopGroup(1);
-        workerGroup = new NioEventLoopGroup();
+        workerGroup = new NioEventLoopGroup(1);
 
         ServerBootstrap bootstrap = new ServerBootstrap();
         bootstrap.group(bossGroup, workerGroup)
@@ -110,15 +115,17 @@ public class RtspControlServer {
                 .childOption(ChannelOption.SO_REUSEADDR, true)
                 .childOption(ChannelOption.SO_KEEPALIVE, true);
 
-        bootstrap.bind().sync();
+        listener = bootstrap.bind().sync().channel();
         Log.i(TAG, "Netty RTSP control server listening on port " + airTunesPort);
     }
 
     public void stop() {
+        if (listener != null) listener.close().syncUninterruptibly();
+        if (workerGroup != null) workerGroup.shutdownGracefully(0, 5, java.util.concurrent.TimeUnit.SECONDS).syncUninterruptibly();
+        if (bossGroup != null) bossGroup.shutdownGracefully(0, 5, java.util.concurrent.TimeUnit.SECONDS).syncUninterruptibly();
+        synchronized (sessionLock) { owner = null; }
         endVideo();
         endAudio();
-        if (bossGroup != null) bossGroup.shutdownGracefully();
-        if (workerGroup != null) workerGroup.shutdownGracefully();
     }
 
     /** Stops the mirroring receiver and lets go of the video decoder and the surface. */
@@ -133,6 +140,7 @@ public class RtspControlServer {
             mirroring.stop();
         }
         VideoHolder.notifySessionEnded();
+        callback.onVideoStopped();
     }
 
     /**
@@ -156,6 +164,7 @@ public class RtspControlServer {
         // In step with the gain the holder drops, so a fresh session starts at full scale
         volumeDb = 0f;
         VideoHolder.releaseAudio();
+        callback.onAudioStopped();
     }
 
     /**
@@ -169,7 +178,7 @@ public class RtspControlServer {
         return (float) Math.pow(10.0, Math.max(db, MIN_DB) / 20.0);
     }
 
-    private class RtspHandler extends ChannelInboundHandlerAdapter {
+    private class RtspHandler extends io.netty.channel.SimpleChannelInboundHandler<FullHttpRequest> {
 
         private final AirPlay airPlay;
         /** When this control connection opened, the zero point for every timing below. */
@@ -188,27 +197,24 @@ public class RtspControlServer {
         public void channelActive(ChannelHandlerContext ctx) throws Exception {
             connectStartMs = SystemClock.elapsedRealtime();
             Log.i(PERF, "Control connection opened from " + ctx.channel().remoteAddress());
-            endVideo();
-            endAudio();
             super.channelActive(ctx);
         }
 
         @Override
         public void channelInactive(ChannelHandlerContext ctx) throws Exception {
             Log.i(TAG, "Control connection closed");
-            endVideo();
-            endAudio();
+            synchronized (sessionLock) {
+                if (owner == this) {
+                    owner = null;
+                    endVideo();
+                    endAudio();
+                }
+            }
             super.channelInactive(ctx);
         }
 
         @Override
-        public void channelRead(ChannelHandlerContext ctx, Object msg) {
-            if (!(msg instanceof FullHttpRequest)) {
-                ctx.fireChannelRead(msg);
-                return;
-            }
-
-            FullHttpRequest request = (FullHttpRequest) msg;
+        protected void channelRead0(ChannelHandlerContext ctx, FullHttpRequest request) {
             String method = request.method().toString();
             String uri = request.uri();
             Log.i(TAG, "Request: " + method + " " + uri);
@@ -216,94 +222,105 @@ public class RtspControlServer {
             Log.i(PERF, "+" + (reqStartMs - connectStartMs) + "ms since connect -> "
                     + method + " " + uri);
 
+            DefaultFullHttpResponse response = createResponse(request);
             try {
-                if (!handleRequest(ctx, request)) {
-                    // Everything gets an answer, even what is not recognised: a sender left
-                    // without one waits out its own timeout instead of carrying on
-                    Log.w(TAG, "Unhandled: " + method + " " + uri);
-                    sendResponse(ctx, request,
-                            createResponse(request, RtspResponseStatuses.NOT_IMPLEMENTED));
-                }
+                handleRequest(ctx, request, response);
             } catch (Exception e) {
-                // Nothing has been written at this point: every path that answers does so as its
-                // last act, so there is no risk of a second response confusing the sender
                 Log.e(TAG, "Error handling " + method + " " + uri, e);
-                sendResponse(ctx, request,
-                        createResponse(request, RtspResponseStatuses.INTERNAL_SERVER_ERROR));
-            } finally {
-                Log.i(PERF, "handled " + method + " " + uri + " in "
-                        + (SystemClock.elapsedRealtime() - reqStartMs) + "ms");
-                // This handler is the end of the pipeline, so the buffer is released here and the
-                // message is not passed on. Doing both would hand the tail something already freed.
-                request.release();
+                response.content().clear();
+                response.setStatus(RtspResponseStatuses.INTERNAL_SERVER_ERROR);
             }
+            // A malformed/unsupported SETUP must not reserve the single receiver forever.
+            if ("SETUP".equals(method) && response.status().code() != 200) {
+                synchronized (sessionLock) {
+                    if (owner == this && mirroringReceiver == null && audioReceiver == null) owner = null;
+                }
+            }
+            HttpUtil.setContentLength(response, response.content().readableBytes());
+            ctx.writeAndFlush(response);
         }
 
-        private boolean handleRequest(ChannelHandlerContext ctx, FullHttpRequest request) throws Exception {
+        private FullHttpResponse handleRequest(ChannelHandlerContext ctx, FullHttpRequest request, DefaultFullHttpResponse response) throws Exception {
             String method = request.method().toString();
             String uri = request.uri();
 
             switch (uri) {
                 case "/info": {
-                    DefaultFullHttpResponse response = createResponse(request);
+
                     airPlay.info(new ByteBufOutputStream(response.content()));
-                    return sendResponse(ctx, request, response);
+                    return response;
                 }
                 case "/pair-setup": {
-                    DefaultFullHttpResponse response = createResponse(request);
+
                     airPlay.pairSetup(new ByteBufOutputStream(response.content()));
-                    return sendResponse(ctx, request, response);
+                    return response;
                 }
                 case "/pair-verify": {
-                    DefaultFullHttpResponse response = createResponse(request);
+
                     airPlay.pairVerify(new ByteBufInputStream(request.content()),
                             new ByteBufOutputStream(response.content()));
-                    return sendResponse(ctx, request, response);
+                    return response;
                 }
                 case "/fp-setup": {
-                    DefaultFullHttpResponse response = createResponse(request);
+
                     airPlay.fairPlaySetup(new ByteBufInputStream(request.content()),
                             new ByteBufOutputStream(response.content()));
-                    return sendResponse(ctx, request, response);
+                    return response;
                 }
                 case "/feedback":
                 case "/audioMode": {
-                    DefaultFullHttpResponse response = createResponse(request);
-                    return sendResponse(ctx, request, response);
+
+                    return response;
                 }
             }
 
+            if (("FLUSH".equals(method) || "TEARDOWN".equals(method)
+                    || "SET_PARAMETER".equals(method)) && owner != this) {
+                return response.setStatus(RtspResponseStatuses.SESSION_NOT_FOUND);
+            }
             if ("SETUP".equals(method)) {
-                return handleSetup(ctx, request);
+                return handleSetup(ctx, request, response);
             } else if ("RECORD".equals(method)) {
-                DefaultFullHttpResponse response = createResponse(request);
+
                 response.headers().add("Audio-Latency", "11025");
                 response.headers().add("Audio-Jack-Status", "connected; type=analog");
-                return sendResponse(ctx, request, response);
+                return response;
             } else if ("GET_PARAMETER".equals(method)) {
-                DefaultFullHttpResponse response = createResponse(request);
+
                 response.headers().add("Content-Type", "text/parameters");
                 String body = String.format(Locale.US, "volume: %f\r\n", volumeDb);
                 response.content().writeBytes(body.getBytes(StandardCharsets.US_ASCII));
-                return sendResponse(ctx, request, response);
+                return response;
             } else if ("SET_PARAMETER".equals(method)) {
                 handleSetParameter(request);
-                DefaultFullHttpResponse response = createResponse(request);
-                return sendResponse(ctx, request, response);
+
+                return response;
             } else if ("FLUSH".equals(method)) {
-                DefaultFullHttpResponse response = createResponse(request);
-                return sendResponse(ctx, request, response);
+                AudioReceiver receiver;
+                synchronized (sessionLock) { receiver = audioReceiver; }
+                if (receiver != null) receiver.flush();
+
+                return response;
             } else if ("TEARDOWN".equals(method)) {
                 handleTeardown(request);
-                DefaultFullHttpResponse response = createResponse(request);
-                return sendResponse(ctx, request, response);
+
+                return response;
             }
 
-            return false;
+            return response.setStatus(RtspResponseStatuses.NOT_IMPLEMENTED);
         }
 
-        private boolean handleSetup(ChannelHandlerContext ctx, FullHttpRequest request) throws Exception {
-            DefaultFullHttpResponse response = createResponse(request);
+        private FullHttpResponse handleSetup(ChannelHandlerContext ctx, FullHttpRequest request, DefaultFullHttpResponse response) throws Exception {
+            if (!callback.approveSender(airPlay.senderIdentity(), String.valueOf(ctx.channel().remoteAddress()))) {
+                return response.setStatus(RtspResponseStatuses.FORBIDDEN);
+            }
+            synchronized (sessionLock) {
+                if (owner != null && owner != this) {
+                    return response.setStatus(RtspResponseStatuses.NOT_ENOUGH_BANDWIDTH);
+                }
+                owner = this;
+            }
+
 
             // Try to get media stream info from body
             request.content().markReaderIndex();
@@ -312,7 +329,7 @@ public class RtspControlServer {
                 mediaStreamInfo = airPlay.rtspGetMediaStreamInfo(
                         new ByteBufInputStream(request.content()));
             } catch (Exception e) {
-                Log.d(TAG, "getMediaStreamInfo failed (expected for encryption setup): " + e.getMessage());
+                return response.setStatus(RtspResponseStatuses.BAD_REQUEST);
             }
 
             if (mediaStreamInfo == null) {
@@ -320,14 +337,14 @@ public class RtspControlServer {
                 request.content().resetReaderIndex();
                 airPlay.rtspSetupEncryption(new ByteBufInputStream(request.content()));
                 Log.i(TAG, "Encryption setup done");
-                return sendResponse(ctx, request, response);
+                return response;
             }
 
             switch (mediaStreamInfo.getStreamType()) {
                 case VIDEO: {
                     VideoStreamInfo videoInfo = (VideoStreamInfo) mediaStreamInfo;
                     Log.i(TAG, "Setting up VIDEO stream, connectionID: " + videoInfo.getStreamConnectionID());
-                    callback.onVideoFormat(1920, 1080);
+                    endVideo();
 
                     // Start mirroring receiver. The socket is bound now, on this thread, so the
                     // port is already accepting by the time the reply goes back and the sender's
@@ -342,63 +359,53 @@ public class RtspControlServer {
 
                     airPlay.rtspSetupVideo(new ByteBufOutputStream(response.content()),
                             airPlayPort, airTunesPort, 7011);
-                    return sendResponse(ctx, request, response);
+                    return response;
                 }
                 case AUDIO: {
                     AudioStreamInfo audioInfo = (AudioStreamInfo) mediaStreamInfo;
                     Log.i(TAG, "Setting up AUDIO stream, format: " + audioInfo.getAudioFormat() +
                             ", compression: " + audioInfo.getCompressionType());
 
-                    int sampleRate = 44100;
-                    int channels = 2;
-                    try {
-                        String fmtName = audioInfo.getAudioFormat().name();
-                        String[] parts = fmtName.split("_");
-                        for (String part : parts) {
-                            try {
-                                int val = Integer.parseInt(part);
-                                if (val >= 8000 && val <= 96000) sampleRate = val;
-                                else if (val == 1 || val == 2) channels = val;
-                            } catch (NumberFormatException e) { /* skip */ }
-                        }
-                    } catch (Exception e) { /* default */ }
+                    if (audioInfo.getAudioFormat() == null
+                            || audioInfo.getCompressionType() != AudioStreamInfo.CompressionType.AAC_ELD
+                            || (audioInfo.getSamplesPerFrame() != 0 && audioInfo.getSamplesPerFrame() != 480)) {
+
+                        return response.setStatus(RtspResponseStatuses.UNSUPPORTED_TRANSPORT);
+                    }
+                    endAudio();
+                    int sampleRate = audioInfo.getAudioFormat().sampleRate;
+                    int channels = audioInfo.getAudioFormat().channels;
 
                     boolean isAacEld = audioInfo.getCompressionType() == AudioStreamInfo.CompressionType.AAC_ELD;
                     Log.i(TAG, "Audio params: sampleRate=" + sampleRate + ", channels=" + channels + ", isAacEld=" + isAacEld);
                     callback.onAudioFormat(sampleRate, channels);
 
-                    // Start audio receiver (UDP)
-                    final Object monitor = new Object();
-                    AudioReceiver receiver = new AudioReceiver(airPlay, callback, monitor,
+                    AudioReceiver receiver = new AudioReceiver(airPlay, callback,
                             sampleRate, channels, isAacEld);
-                    Thread audioThread = new Thread(receiver);
-                    audioThread.start();
-                    long audioWaitStart = SystemClock.elapsedRealtime();
-                    synchronized (monitor) { monitor.wait(5000); }
-                    Log.i(PERF, "AUDIO SETUP waited " + (SystemClock.elapsedRealtime() - audioWaitStart)
-                            + "ms for the audio socket (cap 5000), port=" + receiver.getPort());
+                    AudioControlServer control = new AudioControlServer();
+                    try {
+                        receiver.open();
+                        control.open();
+                    } catch (Exception failure) {
+                        receiver.stop();
+                        control.stop();
+                        callback.onAudioStopped();
 
-                    // Start audio control server (UDP)
-                    final Object controlMonitor = new Object();
-                    AudioControlServer control = new AudioControlServer(controlMonitor);
-                    Thread audioControlThread = new Thread(control);
-                    audioControlThread.start();
-                    long controlWaitStart = SystemClock.elapsedRealtime();
-                    synchronized (controlMonitor) { controlMonitor.wait(5000); }
-                    Log.i(PERF, "AUDIO SETUP waited " + (SystemClock.elapsedRealtime() - controlWaitStart)
-                            + "ms for the control socket (cap 5000), port=" + control.getPort());
-
+                        throw failure;
+                    }
                     synchronized (sessionLock) {
                         audioReceiver = receiver;
                         audioControlServer = control;
                     }
+                    new Thread(receiver, "AirPlayAudio").start();
+                    new Thread(control, "AirPlaySync").start();
 
                     airPlay.rtspSetupAudio(new ByteBufOutputStream(response.content()),
                             receiver.getPort(), control.getPort());
-                    return sendResponse(ctx, request, response);
+                    return response;
                 }
             }
-            return false;
+            return response.setStatus(RtspResponseStatuses.NOT_IMPLEMENTED);
         }
 
         /**
@@ -424,6 +431,7 @@ public class RtspControlServer {
                 }
                 try {
                     float db = Float.parseFloat(line.substring(colon + 1).trim());
+                    if (!Float.isFinite(db)) continue;
                     volumeDb = db;
                     float gain = gainForDb(db);
                     Log.i(TAG, "Sender set the volume to " + db + "dB, gain " + gain);
@@ -437,7 +445,7 @@ public class RtspControlServer {
         private void handleTeardown(FullHttpRequest request) {
             MediaStreamInfo info = null;
             try {
-                info = airPlay.rtspGetMediaStreamInfo(new ByteBufInputStream(request.content()));
+                if (request.content().isReadable()) info = airPlay.rtspGetMediaStreamInfo(new ByteBufInputStream(request.content()));
             } catch (Exception e) {
                 Log.w(TAG, "Could not read the teardown body, treating it as a full teardown", e);
             }
@@ -465,14 +473,6 @@ public class RtspControlServer {
                 response.headers().add("CSeq", cSeq);
             }
             return response;
-        }
-
-        private boolean sendResponse(ChannelHandlerContext ctx, FullHttpRequest request,
-                                       FullHttpResponse response) {
-            HttpUtil.setContentLength(response, response.content().readableBytes());
-            ctx.writeAndFlush(response);
-            Log.d(TAG, "Sent response for " + request.method() + " " + request.uri());
-            return true;
         }
 
         @Override

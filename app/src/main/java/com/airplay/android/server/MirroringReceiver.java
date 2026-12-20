@@ -32,10 +32,11 @@ public class MirroringReceiver implements Runnable {
     private final int port;
     private final AirPlay airPlay;
     private final VideoCallbackInterface callback;
-    private ServerSocket serverSocket;
-    private Socket client;
+    private volatile ServerSocket serverSocket;
+    private volatile Socket client;
     /** Set by {@link #stop()} so the loop can tell a shutdown apart from a real failure. */
     private volatile boolean stopping;
+    private volatile Thread receiverThread;
     /** When {@link #open()} bound the socket, the zero point for the first-frame timings. */
     private long openedAtMs;
 
@@ -67,6 +68,7 @@ public class MirroringReceiver implements Runnable {
 
     @Override
     public void run() {
+        receiverThread = Thread.currentThread();
         // This thread does nothing but drain the socket and decrypt; if it loses the CPU the
         // sender's window fills up and the picture stutters, so it runs above the default
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY);
@@ -75,6 +77,7 @@ public class MirroringReceiver implements Runnable {
             Socket accepted = serverSocket.accept();
             accepted.setTcpNoDelay(true);
             client = accepted;
+            if (stopping) return;
             Log.i(TAG, "Mirroring client connected");
             Log.i(PERF, "Mirroring client connected after "
                     + (SystemClock.elapsedRealtime() - acceptStart) + "ms wait on accept()");
@@ -82,6 +85,7 @@ public class MirroringReceiver implements Runnable {
                     new BufferedInputStream(accepted.getInputStream(), 64 * 1024));
 
             byte[] headerBuf = new byte[HEADER_SIZE];
+            ByteBuffer header = ByteBuffer.wrap(headerBuf).order(ByteOrder.LITTLE_ENDIAN);
             boolean firstSpsPps = true;
             boolean firstVideo = true;
 
@@ -89,14 +93,14 @@ public class MirroringReceiver implements Runnable {
                 // Read header (128 bytes, little-endian)
                 in.readFully(headerBuf, 0, HEADER_SIZE);
 
-                ByteBuffer header = ByteBuffer.wrap(headerBuf).order(ByteOrder.LITTLE_ENDIAN);
+                header.clear();
                 int payloadSize = header.getInt(0);
                 short payloadType = (short) (header.getShort(4) & 0xFF);
                 // short payloadOption = header.getShort(6);
 
                 if (payloadSize <= 0 || payloadSize > MAX_PAYLOAD_SIZE) {
                     Log.w(TAG, "Invalid payload size: " + payloadSize);
-                    continue;
+                    throw new IOException("Invalid mirroring payload size");
                 }
 
                 // Read payload
@@ -147,6 +151,7 @@ public class MirroringReceiver implements Runnable {
             // Without this the listening socket outlives the thread and the next SETUP
             // cannot bind the mirroring port again
             closeQuietly();
+            receiverThread = null;
             Log.i(TAG, "Mirroring receiver stopped");
         }
     }
@@ -158,6 +163,12 @@ public class MirroringReceiver implements Runnable {
     public void stop() {
         stopping = true;
         closeQuietly();
+        Thread reader = receiverThread;
+        if (reader != null && reader != Thread.currentThread()) {
+            reader.interrupt();
+            try { reader.join(3000); }
+            catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+        }
     }
 
     private void closeQuietly() {
@@ -204,33 +215,27 @@ public class MirroringReceiver implements Runnable {
     }
 
     private void processVideo(byte[] payload, long senderUs) {
-        // Convert NALU length prefix from 4-byte big-endian to Annex B (0x00000001)
-        int offset = 0;
-        while (offset < payload.length) {
-            if (offset + 4 > payload.length) break;
-            int naluLen = ((payload[offset] & 0xFF) << 24)
-                    | ((payload[offset + 1] & 0xFF) << 16)
-                    | ((payload[offset + 2] & 0xFF) << 8)
-                    | (payload[offset + 3] & 0xFF);
-
-            if (naluLen <= 0 || offset + 4 + naluLen > payload.length) {
-                Log.w(TAG, "NALU break: naluLen=" + naluLen + ", offset=" + offset + ", total=" + payload.length);
-                if (naluLen > 0 && payload.length - offset - 4 > 4) {
-                    Log.w(TAG, "NALU length error");
-                    return;
-                }
-                break;
-            }
-
-            // Replace length prefix with Annex B start code
-            payload[offset] = 0;
-            payload[offset + 1] = 0;
-            payload[offset + 2] = 0;
-            payload[offset + 3] = 1;
-            offset += 4 + naluLen;
+        if (!convertToAnnexB(payload)) {
+            Log.w(TAG, "Malformed H.264 access unit");
+            return;
         }
-
         callback.onVideo(payload, senderUs);
+    }
+
+    /** Converts length-prefixed NAL units in place, rejecting every truncated/overflowing length. */
+    static boolean convertToAnnexB(byte[] payload) {
+        int offset = 0;
+        if (payload.length == 0) return false;
+        while (offset < payload.length) {
+            if (payload.length - offset < 4) return false;
+            int length = ((payload[offset] & 255) << 24) | ((payload[offset + 1] & 255) << 16)
+                    | ((payload[offset + 2] & 255) << 8) | (payload[offset + 3] & 255);
+            if (length <= 0 || length > payload.length - offset - 4) return false;
+            payload[offset] = payload[offset + 1] = payload[offset + 2] = 0;
+            payload[offset + 3] = 1;
+            offset += length + 4;
+        }
+        return true;
     }
 
     private void processSPSPPS(byte[] payload) {
@@ -240,12 +245,14 @@ public class MirroringReceiver implements Runnable {
         buf.position(6); // Skip 6 bytes
 
         short spsLen = buf.getShort();
+        if (spsLen == 0 || (spsLen & 0xFFFF) > buf.remaining() - 3) throw new IllegalArgumentException("Truncated SPS");
         byte[] sps = new byte[spsLen & 0xFFFF];
         buf.get(sps);
 
         buf.get(); // skip 1 byte (pps count)
 
         short ppsLen = buf.getShort();
+        if (ppsLen == 0 || (ppsLen & 0xFFFF) > buf.remaining()) throw new IllegalArgumentException("Truncated PPS");
         byte[] pps = new byte[ppsLen & 0xFFFF];
         buf.get(pps);
 
