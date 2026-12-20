@@ -30,9 +30,21 @@ local.properties
 keystore.properties
 *.jks
 *.keystore
+*.p12
+*.pfx
+*.pem
+*.key
 
 # Build artifacts
 *.apk
+*.aab
+
+# Local test runs and diagnostic artifacts are not repository content.
+/validation/
+/reports/
+/recordings/
+/benchmarks/
+/screenshots/
 
 # Keep CI configuration visible.
 !.github/

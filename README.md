@@ -17,7 +17,7 @@ A clean, lightweight, open-source Apple AirPlay screen mirroring receiver built 
 - **Synchronized Audio**: Hardware-accelerated AAC-ELD audio decryption and low-latency playback via `AudioTrack`.
 - **Zero Configuration**: AirPlay via mDNS (`_airplay._tcp:7000` / `_raop._tcp:5000`), DLNA via SSDP/UPnP. Instantly discoverable in macOS Control Center, iOS Screen Mirroring and any DLNA control point on the network.
 - **TV Remote Friendly**: Supports standard Android TV remote D-Pad controls: OK pauses, ←/→ seek ±30s, ↑/↓ volume, long-OK/menu opens app info. Controls auto-hide during playback.
-- **Companion to [OpenDisplay](https://github.com/alexqem/OpenDisplay)**: Pairs with OpenDisplay on Apple Silicon Mac for desktop resolution and HiDPI controls. Native 1440p/4K transport is not supported by the current H.264 negotiation; see validation notes below.
+- **Companion to [OpenDisplay](https://github.com/alexqem/OpenDisplay)**: Pairs with OpenDisplay on Apple Silicon Mac for desktop resolution and HiDPI controls. The receiver currently negotiates up to 1080p60 H.264.
 
 ### Installation
 Download the pre-built `airplay-tv-receiver.apk` from [Releases](https://github.com/alexqem/airplay-tv-receiver/releases) and install via ADB:
@@ -40,7 +40,7 @@ Or transfer to your TV via flash drive / file manager and open it.
 - **Синхронный звук**: Декодирование аудиопотока AAC-ELD без рассинхрона через `AudioTrack`.
 - **Мгновенное обнаружение**: AirPlay анонсируется по Bonjour mDNS (`_airplay._tcp:7000`, `_raop._tcp:5000`), DLNA — по SSDP/UPnP. Появляется в меню «Повтор экрана» на Mac/iOS и в списке устройств любого DLNA-плеера.
 - **Управление пультом**: Полноценная поддержка пульта Android TV (D-Pad): ОК — пауза, ←/→ — перемотка ±30с, ↑/↓ — громкость, долгое ОК/меню — «О приложении». Интерфейс автоматически скрывается при начале трансляции.
-- **Совместимость с [OpenDisplay](https://github.com/alexqem/OpenDisplay)**: Позволяет управлять разрешением рабочего стола и HiDPI с Mac. Нативный поток 1440p/4K текущей версией не подтверждён: см. результаты проверки ниже.
+- **Совместимость с [OpenDisplay](https://github.com/alexqem/OpenDisplay)**: Позволяет управлять разрешением рабочего стола и HiDPI с Mac. Ресивер принимает H.264 с разрешением до 1080p60.
 
 ### Установка
 Скачайте готовый `airplay-tv-receiver.apk` со страницы [Releases](https://github.com/alexqem/airplay-tv-receiver/releases) и установите через ADB:
@@ -95,11 +95,8 @@ AirPlay PIN/SRP implementation. Reconnect after approving a sender.
 Video remains H.264 decoded to a SurfaceView. The picture retains its aspect ratio
 with a black background. AAC-ELD is decoded through MediaCodec and played through
 AudioTrack using the negotiated rate and channel count. Unimplemented codecs are
-rejected instead of treating compressed data as PCM. Validation on 2026-11-15 with
-OpenDisplay commit `4c97f9738bc2f5824658209875207f8e0ae468d0` and Fire TV AFTKA
-found that Ultra Sharp changes the Mac desktop to 1440p/4K, while the receiver
-still decodes 1920×1080 H.264. Desktop resolution must not be mistaken for encoded
-video resolution. The receiver advertises 1080p and does not implement the
+rejected instead of treating compressed data as PCM. Desktop resolution must not
+be mistaken for encoded video resolution. The receiver advertises 1080p and does not implement the
 ScreenMultiCodec/HEVC path needed for higher resolution AirPlay streams on current
 Apple clients. Native 1440p/4K transport is therefore not claimed for this build.
 
@@ -121,7 +118,3 @@ Read in-memory decoder/queue timing without enabling verbose logs:
 ```sh
 adb -s <device> shell dumpsys activity service com.airplay.android/.AirPlayService
 ```
-
-Measurements and the review against the original commit are under
-`validation/latency-1080p-2026-11-15/`. Screen-capture timing measures the composed
-image; it does not measure the TV panel's picture processing or touchpad input.
