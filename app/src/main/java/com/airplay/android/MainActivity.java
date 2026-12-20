@@ -5,6 +5,7 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.provider.Settings;
 import android.util.Log;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -14,7 +15,6 @@ import android.view.View;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.FrameLayout;
-import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
@@ -22,15 +22,15 @@ import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 
-import java.net.Inet4Address;
-import java.net.NetworkInterface;
-import java.util.Collections;
+import com.github.serezhka.jap2lib.AirPlayBonjour;
 
 public class MainActivity extends AppCompatActivity implements SurfaceHolder.Callback {
 
     private static final String TAG = "MainActivity";
     /** How long the overlay stays visible after the remote is used, in ms. */
     private static final long CONTROLS_TIMEOUT_MS = 6000;
+    /** Vendor TVs stop the service on their own (dream/screensaver churn); re-check at this rate. */
+    private static final long SERVICE_GUARD_PERIOD_MS = 4000;
 
     private FrameLayout root;
     private SurfaceView surfaceView;
@@ -38,6 +38,7 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
     private View background;
     private LinearLayout controls;
     private Button btnToggle;
+    private Button btnOverlay;
     private TextView statusText;
     private TextView ipText;
     private boolean serverRunning = false;
@@ -62,10 +63,22 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
             displayIpAddress();
         }
     };
-    /** Set when the user stops the server by hand, so returning to the app does not restart it. */
-    private boolean userStopped = false;
     private int videoWidth;
     private int videoHeight;
+
+    private final android.os.Handler mainHandler = new android.os.Handler(
+            android.os.Looper.getMainLooper());
+
+    private final Runnable serviceGuard = new Runnable() {
+        @Override
+        public void run() {
+            if (!AirPlayService.userStopped && !AirPlayService.isRunning()) {
+                Log.w(TAG, "Receiver died on its own, restarting the service");
+                startServer();
+            }
+            mainHandler.postDelayed(this, SERVICE_GUARD_PERIOD_MS);
+        }
+    };
 
     private final Runnable hideControls = new Runnable() {
         @Override
@@ -90,6 +103,7 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
         background = findViewById(R.id.background);
         controls = findViewById(R.id.controls);
         btnToggle = findViewById(R.id.btn_toggle);
+        btnOverlay = findViewById(R.id.btn_overlay);
         statusText = findViewById(R.id.status_text);
         ipText = findViewById(R.id.ip_text);
 
@@ -102,14 +116,7 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
         VideoHolder.setVideoSizeListener((width, height) -> runOnUiThread(() -> {
             if (width == 0 || height == 0) {
                 // Session torn down: back to the wallpaper and the controls
-                videoWidth = 0;
-                videoHeight = 0;
-
-                background.setVisibility(View.VISIBLE);
-                controls.removeCallbacks(hideControls);
-                controls.setVisibility(View.VISIBLE);
-                statusText.setText(serverRunning ? getString(R.string.status_running)
-                        : getString(R.string.status_idle));
+                showIdleUi();
                 return;
             }
             boolean firstFrame = videoWidth == 0;
@@ -129,14 +136,12 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
         findViewById(R.id.btn_settings).setOnClickListener(v -> showSettings());
         AvSync.setAdjustmentMs(getSharedPreferences("receiver", MODE_PRIVATE).getInt("delay", 0));
         VideoHolder.setLowLatencyMode(getSharedPreferences("receiver", MODE_PRIVATE).getBoolean("low_latency", true));
+        btnOverlay.setOnClickListener(v -> requestOverlayPermission());
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
-                    != PackageManager.PERMISSION_GRANTED) {
-                ActivityCompat.requestPermissions(this,
-                        new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1);
-            }
-        }
+        // POST_NOTIFICATIONS is deliberately not requested: the system dialog covers the
+        // activity on TV, onStop then stops the service and the receiver goes offline until
+        // the dialog is answered. The foreground service runs fine without it - only the
+        // status notification stays hidden.
 
         ContextCompat.registerReceiver(this, stateReceiver,
                 new android.content.IntentFilter(AirPlayService.ACTION_STATE), ContextCompat.RECEIVER_NOT_EXPORTED);
@@ -144,23 +149,36 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
     }
 
     /**
-     * The receiver is tied to the UI being on screen: mirroring can only be decoded into this
-     * Activity's Surface, so the device advertises itself exactly while the app is visible.
+     * Returning to the UI refreshes background discovery and retries startup after network changes.
      */
     @Override
     protected void onStart() {
         super.onStart();
-        if (!userStopped) {
-            startServer();
+        if (!AirPlayService.userStopped) {
+            // Ensure the service is running and re-announce on the active LAN interface
+            AirPlayService.refresh(this);
+            markServerRunningUi();
+        } else {
+            serverRunning = AirPlayService.isRunning();
+            btnToggle.setText(getString(serverRunning
+                    ? R.string.btn_stop : R.string.btn_start));
+            statusText.setText(getString(serverRunning
+                    ? R.string.status_running : R.string.status_idle));
         }
     }
 
     @Override
-    protected void onStop() {
-        super.onStop();
-        Log.i(TAG, "Activity no longer visible, stopping the receiver");
-        stopServer();
-        userStopped = false;
+    protected void onResume() {
+        super.onResume();
+        updateOverlayButton();
+        mainHandler.removeCallbacks(serviceGuard);
+        mainHandler.postDelayed(serviceGuard, SERVICE_GUARD_PERIOD_MS);
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        mainHandler.removeCallbacks(serviceGuard);
     }
 
     private void displayIpAddress() {
@@ -178,13 +196,20 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
     }
 
     /**
-     * Sizes the surface so the decoded picture keeps its own aspect ratio inside the
-     * window (letterbox), and hangs the frame round it. Without this the codec stretches
-     * every frame to the full screen, so any resolution change on the sender shows up as a
-     * distorted image.
-     *
-     * <p>The picture is given the window less the width of the moulding, so the frame ends up
-     * flush with the top and bottom of the screen and the wallpaper shows down the sides of it.
+     * Covers the old surface with black and restores the idle controls after a session or standby.
+     */
+    private void showIdleUi() {
+        videoWidth = 0;
+        videoHeight = 0;
+        background.setVisibility(View.VISIBLE);
+        controls.removeCallbacks(hideControls);
+        controls.setVisibility(View.VISIBLE);
+        statusText.setText(serverRunning ? getString(R.string.status_running)
+                : getString(R.string.status_idle));
+    }
+
+    /**
+     * Fits the decoded picture inside the window with black letterboxing.
      */
     private void applyVideoAspectRatio() {
         if (videoWidth <= 0 || videoHeight <= 0) return;
@@ -235,6 +260,19 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
         return super.dispatchKeyEvent(event);
     }
 
+    private void requestOverlayPermission() {
+        try {
+            startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    android.net.Uri.parse("package:" + getPackageName())));
+        } catch (Exception e) {
+            // Some TV builds only offer the global list
+            try {
+                startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION));
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
     @Override
     public boolean onTouchEvent(MotionEvent event) {
         if (event.getAction() == MotionEvent.ACTION_DOWN) {
@@ -256,7 +294,7 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
         delay.setInputType(android.text.InputType.TYPE_CLASS_NUMBER | android.text.InputType.TYPE_NUMBER_FLAG_SIGNED);
         delay.setText(String.valueOf(preferences.getInt("delay", 0)));
         android.widget.CheckBox approval = new android.widget.CheckBox(this);
-        approval.setText("Approve unfamiliar senders on this TV");
+        approval.setText("Approve unfamiliar AirPlay senders on this TV");
         approval.setChecked(preferences.getBoolean("approval", false));
         android.widget.CheckBox lowLatency = new android.widget.CheckBox(this);
         lowLatency.setText("Minimum delay for screen control (disable for movie lip-sync)");
@@ -287,18 +325,20 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
 
     private void toggleServer() {
         if (!serverRunning) {
-            userStopped = false;
+            AirPlayService.userStopped = false;
             startServer();
         } else {
-            userStopped = true;
             stopServer();
         }
     }
 
     private void startServer() {
-        Intent intent = new Intent(this, AirPlayService.class);
-        startForegroundService(intent);
+        AirPlayService.userStopped = false;
+        AirPlayService.start(this);
+        markServerRunningUi();
+    }
 
+    private void markServerRunningUi() {
         serverRunning = true;
         btnToggle.setText(R.string.btn_stop);
         statusText.setText("Starting…");
@@ -306,18 +346,17 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
     }
 
     private void stopServer() {
-        // stopService (rather than a command Intent) also works while the Activity is being
-        // torn down, when starting a service would be treated as a background start
-        stopService(new Intent(this, AirPlayService.class));
+        AirPlayService.requestStop(this);
 
         serverRunning = false;
-        videoWidth = 0;
-        videoHeight = 0;
+        showIdleUi();
         btnToggle.setText(R.string.btn_start);
-        statusText.setText(R.string.status_idle);
-        controls.setVisibility(View.VISIBLE);
+    }
 
-        background.setVisibility(View.VISIBLE);
+    /** Overlay permission is what lets a cast or mirror open its screen from the background. */
+    private void updateOverlayButton() {
+        boolean granted = Settings.canDrawOverlays(this);
+        btnOverlay.setVisibility(granted ? View.GONE : View.VISIBLE);
     }
 
     @Override
@@ -335,7 +374,14 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
         Log.i(TAG, "Surface destroyed");
-        VideoHolder.release();
+        VideoHolder.releaseSurface();
+        // Nothing can reach the screen any more, so put it back in its idle state right here.
+        // The release above forgets the session's geometry without a word, and a teardown that
+        // arrives later finds nothing left to clear and says nothing either. Without this the
+        // screen kept the last session's shape - wallpaper hidden, the surface left where the
+        // video was - and coming back to it from standby or the launcher showed an empty surface
+        // instead of the wallpaper, until the receiver was stopped and started by hand.
+        showIdleUi();
     }
 
     @Override
@@ -344,5 +390,6 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
         unregisterReceiver(stateReceiver);
         VideoHolder.setVideoSizeListener(null);
         controls.removeCallbacks(hideControls);
+        mainHandler.removeCallbacks(serviceGuard);
     }
 }

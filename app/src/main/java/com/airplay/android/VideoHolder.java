@@ -246,9 +246,14 @@ public class VideoHolder {
     }
 
     public static void release() {
+        releaseAudio();
+        releaseSurface();
+    }
+
+    /** The service owns audio; closing the UI only releases its video surface and decoder. */
+    public static void releaseSurface() {
         MediaCodec decoder;
         HandlerThread thread;
-        releaseAudio();
         synchronized (LIFECYCLE_LOCK) {
             synchronized (LOCK) {
                 decoder = sDecoder;

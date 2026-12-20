@@ -123,7 +123,10 @@ public class RtspControlServer {
         if (listener != null) listener.close().syncUninterruptibly();
         if (workerGroup != null) workerGroup.shutdownGracefully(0, 5, java.util.concurrent.TimeUnit.SECONDS).syncUninterruptibly();
         if (bossGroup != null) bossGroup.shutdownGracefully(0, 5, java.util.concurrent.TimeUnit.SECONDS).syncUninterruptibly();
-        synchronized (sessionLock) { owner = null; }
+        synchronized (sessionLock) {
+            com.airplay.android.PlaybackSession.get().release(owner);
+            owner = null;
+        }
         endVideo();
         endAudio();
     }
@@ -208,6 +211,7 @@ public class RtspControlServer {
                     owner = null;
                     endVideo();
                     endAudio();
+                    com.airplay.android.PlaybackSession.get().release(this);
                 }
             }
             super.channelInactive(ctx);
@@ -233,7 +237,10 @@ public class RtspControlServer {
             // A malformed/unsupported SETUP must not reserve the single receiver forever.
             if ("SETUP".equals(method) && response.status().code() != 200) {
                 synchronized (sessionLock) {
-                    if (owner == this && mirroringReceiver == null && audioReceiver == null) owner = null;
+                    if (owner == this && mirroringReceiver == null && audioReceiver == null) {
+                        owner = null;
+                        com.airplay.android.PlaybackSession.get().release(this);
+                    }
                 }
             }
             HttpUtil.setContentLength(response, response.content().readableBytes());
@@ -316,6 +323,9 @@ public class RtspControlServer {
             }
             synchronized (sessionLock) {
                 if (owner != null && owner != this) {
+                    return response.setStatus(RtspResponseStatuses.NOT_ENOUGH_BANDWIDTH);
+                }
+                if (!com.airplay.android.PlaybackSession.get().acquire(this)) {
                     return response.setStatus(RtspResponseStatuses.NOT_ENOUGH_BANDWIDTH);
                 }
                 owner = this;
@@ -456,6 +466,12 @@ public class RtspControlServer {
             }
             if (info == null || info.getStreamType() == MediaStreamInfo.StreamType.AUDIO) {
                 endAudio();
+            }
+            synchronized (sessionLock) {
+                if (owner == this && mirroringReceiver == null && audioReceiver == null) {
+                    owner = null;
+                    com.airplay.android.PlaybackSession.get().release(this);
+                }
             }
         }
 

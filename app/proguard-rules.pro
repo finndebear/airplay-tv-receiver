@@ -44,4 +44,7 @@
 -keepattributes RuntimeVisibleAnnotations,RuntimeInvisibleAnnotations,AnnotationDefault
 -keep @interface io.netty.channel.ChannelHandler$Sharable
 -keep @interface io.netty.channel.ChannelHandlerMask$Skip
+# libVLC's JNI locates Java callback classes, constructors and fields by name.
+# Its AAR does not supply consumer keep rules; these names must survive release shrinking.
+-keep class org.videolan.libvlc.** { *; }
 -keep,allowshrinking,allowobfuscation class com.airplay.android.server.RtspControlServer$RtspHandler { *; }

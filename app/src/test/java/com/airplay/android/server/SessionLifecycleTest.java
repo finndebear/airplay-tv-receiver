@@ -43,4 +43,26 @@ public class SessionLifecycleTest {
   receiver.stop();worker.join(3500);
   assertFalse("receiver must terminate even when stopped before accept",worker.isAlive());
  }
+ @Test public void dlnaBlocksAirPlayAndAnInvalidRetryReleasesItsReservation() throws Exception {
+  Object dlna=new Object(), next=new Object();
+  assertTrue(PlaybackSession.get().acquire(dlna));
+  RtspControlServer server=new RtspControlServer(0,0,sink);
+  Class<?> type=Class.forName("com.airplay.android.server.RtspControlServer$RtspHandler");
+  Constructor<?> ctor=type.getDeclaredConstructor(RtspControlServer.class,AirPlay.class);ctor.setAccessible(true);
+  EmbeddedChannel channel=new EmbeddedChannel((ChannelHandler)ctor.newInstance(server,new AirPlay()));
+  try {
+   for(int expected:new int[]{453,400}) {
+    channel.writeInbound(new io.netty.handler.codec.http.DefaultFullHttpRequest(
+     io.netty.handler.codec.rtsp.RtspVersions.RTSP_1_0,io.netty.handler.codec.rtsp.RtspMethods.SETUP,"rtsp://receiver/session",
+     io.netty.buffer.Unpooled.wrappedBuffer(new byte[]{1,2,3})));
+    io.netty.handler.codec.http.FullHttpResponse response=channel.readOutbound();
+    try {assertEquals(expected,response.status().code());}
+    finally {response.release();}
+    PlaybackSession.get().release(dlna);
+   }
+   assertTrue(PlaybackSession.get().acquire(next));
+  } finally {
+   channel.finishAndReleaseAll();PlaybackSession.get().release(dlna);PlaybackSession.get().release(next);
+  }
+ }
 }
