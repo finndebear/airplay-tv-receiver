@@ -170,16 +170,25 @@ public class DlnaPlayerActivity extends Activity implements DlnaController.Playe
     @Override
     protected void onDestroy() {
         super.onDestroy();
-        DlnaController.get().detachPlayer(this);
-        if (mediaPlayer != null) {
-            mediaPlayer.setEventListener(null);
-            mediaPlayer.stop();
-            mediaPlayer.release();
-            mediaPlayer = null;
-        }
-        if (libVlc != null) {
-            libVlc.release();
-            libVlc = null;
+        main.removeCallbacks(progressTicker);
+        overlay.removeCallbacks(hideOverlay);
+        try {
+            try {
+                if (mediaPlayer != null) {
+                    mediaPlayer.setEventListener(null);
+                    mediaPlayer.stop();
+                    mediaPlayer.release();
+                    mediaPlayer = null;
+                }
+            } finally {
+                if (libVlc != null) {
+                    libVlc.release();
+                    libVlc = null;
+                }
+            }
+        } finally {
+            // Admit the next protocol only once the old native decoder/audio output is gone.
+            DlnaController.get().detachPlayer(this);
         }
     }
 
