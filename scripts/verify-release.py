@@ -23,6 +23,7 @@ def verify(apk, dexdump=None):
         for name in names:
             if name.endswith('.dex'):
                 dex = archive.read(name)
+                assert b'FrameBenchmarkActivity' not in dex, 'Benchmark code in release'
                 for secret in (b'Shared secret:', b'FairPlay AES key decrypted:', b'Audio shk:'):
                     assert secret not in dex, 'Secret logging remains'
     if dexdump:

@@ -55,6 +55,19 @@ The receive-to-decode percentiles cover the receiver queue and codec through the
 
 The H.264 queue is limited to 40 access units and 8 MiB. Backpressure preserves reference pictures. The audio ring starts at 200 ms on typical devices and can grow to 240 ms on starvation. A small rate adjustment compensates for slow clock differences. None of these audio settings delay the video in Minimum delay mode.
 
+## Startup benchmark
+
+Use a dedicated Android 10+ device with no other receiver running. Set `serial` to its ADB serial. The optional target and test harness have separate package names and use local debug signing.
+
+```sh
+./gradlew -PmeasureStartup :app:assembleBenchmark :macrobenchmark:assembleBenchmark
+adb -s "$serial" install -r -g app/build/outputs/apk/benchmark/app-benchmark.apk
+adb -s "$serial" install -r -g macrobenchmark/build/outputs/apk/benchmark/macrobenchmark-benchmark.apk
+adb -s "$serial" shell am instrument -w -e class com.airplay.benchmark.StartupBenchmark com.airplay.benchmark/androidx.test.runner.AndroidJUnitRunner
+```
+
+Each mode runs ten cold starts with or without the packaged ART profile. PixelCopy confirms that a synthetic H.264 frame reached the surface. The trace starts just before the decoder receives its parameters. It excludes network discovery, transport and panel delay. Use a physical device for performance comparisons.
+
 ## License
 
 GPL-3.0. See [Third-party notices and source history](THIRD_PARTY_NOTICES.md).

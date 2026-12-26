@@ -42,6 +42,14 @@ android {
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
             signingConfig = useReleaseKeystore ? signingConfigs.release : null
         }
+        if (providers.gradleProperty('measureStartup').isPresent()) {
+            benchmark {
+                initWith release
+                matchingFallbacks = ['release']
+                signingConfig = signingConfigs.debug
+                applicationIdSuffix = '.benchmark'
+            }
+        }
         debug {
             minifyEnabled = false
         }
