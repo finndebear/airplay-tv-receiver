@@ -5,8 +5,6 @@ import android.net.ConnectivityManager;
 import android.net.LinkAddress;
 import android.net.LinkProperties;
 import android.util.Log;
-import com.airplay.android.dlna.DlnaController;
-import com.airplay.android.dlna.DlnaRenderer;
 import com.airplay.android.server.AirPlayServer;
 import com.github.serezhka.jap2lib.AirPlay;
 import com.github.serezhka.jap2lib.AirPlayBonjour;
@@ -16,7 +14,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
-/** Only the lifecycle executor owns servers. A new Service queues behind the previous close. */
+/** Only the lifecycle executor owns the server. A new Service queues behind the previous close. */
 final class ReceiverManager {
     private static final ScheduledThreadPoolExecutor WORK = new ScheduledThreadPoolExecutor(1);
     static { WORK.setRemoveOnCancelPolicy(true); }
@@ -24,12 +22,10 @@ final class ReceiverManager {
     private final VideoCallbackInterface callback;
     private final java.util.function.Consumer<String> status;
     private AirPlayServer air;
-    private DlnaRenderer dlna;
     private InetAddress address;
     private String name;
     private ScheduledFuture<?> pending;
     private volatile boolean closed;
-    private long lastAnnouncement;
 
     ReceiverManager(Context context, VideoCallbackInterface callback, java.util.function.Consumer<String> status) {
         this.app = context.getApplicationContext();
@@ -75,7 +71,6 @@ final class ReceiverManager {
         if (!next.equals(address) || !label.equals(name)) stop();
         address = next;
         name = label;
-        String id = AirPlayService.resolveDeviceId(app);
         boolean identityOk = true;
         if (air == null) {
             try { AirPlay.initializeIdentity(app.getFilesDir(), label); }
@@ -85,7 +80,8 @@ final class ReceiverManager {
             }
             if (identityOk) {
                 try {
-                    AirPlayServer server = new AirPlayServer(name, id, 7000, 5000, callback);
+                    AirPlayServer server = new AirPlayServer(name, AirPlayService.resolveDeviceId(app),
+                            7000, 5000, callback);
                     server.start(address);
                     air = server;
                 } catch (Exception | LinkageError failure) { Log.e("Receiver", "AirPlay unavailable", failure); }
@@ -99,31 +95,9 @@ final class ReceiverManager {
             }
         }
         if (closed) return;
-        if (BuildConfig.DLNA) {
-            if (dlna == null) {
-                try {
-                    DlnaRenderer renderer = new DlnaRenderer(AirPlayService.resolveBaseName(app) + " "
-                            + app.getString(R.string.dlna_name_suffix), AirPlayService.resolveDlnaUuid(id));
-                    renderer.start(address);
-                    dlna = renderer;
-                    lastAnnouncement = System.nanoTime();
-                } catch (Exception | LinkageError failure) { Log.e("Receiver", "DLNA unavailable", failure); }
-            } else if (System.nanoTime() - lastAnnouncement > 10_000_000_000L) {
-                try { dlna.reannounce(); lastAnnouncement = System.nanoTime(); }
-                catch (Exception failure) { dlna.stop(); dlna = null; }
-            }
-        }
-        if (!closed) {
-            String state = app.getString(R.string.receiver_ready,
-                    identityOk ? readiness(air != null) : app.getString(R.string.identity_error),
-                    BuildConfig.DLNA ? readiness(dlna != null) : app.getString(R.string.disabled));
-            status.accept(state);
-            if (air == null || (BuildConfig.DLNA && dlna == null)) retry();
-        }
-    }
-
-    private String readiness(boolean ready) {
-        return app.getString(ready ? R.string.ready : R.string.retrying);
+        int state = !identityOk ? R.string.identity_error : air != null ? R.string.ready : R.string.retrying;
+        status.accept(app.getString(R.string.receiver_ready, app.getString(state)));
+        if (air == null) retry();
     }
 
     synchronized void close() {
@@ -133,11 +107,6 @@ final class ReceiverManager {
     }
 
     private void stop() {
-        if (dlna != null) {
-            dlna.stop();
-            dlna = null;
-            DlnaController.get().onStopPlayback();
-        }
         if (air != null) { air.stop(); air = null; }
     }
 }

@@ -2,7 +2,7 @@
 # Run only on an ephemeral Linux runner with KVM and an Android SDK.
 set -euo pipefail
 image='system-images;android-37.0;aosp_atd;x86_64'
-sdkmanager emulator 'platforms;android-37.0' 'build-tools;37.0.0' 'ndk;30.0.16248370' "$image"
+sdkmanager emulator 'platforms;android-37.0' 'build-tools;37.0.0' "$image"
 export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
 mkdir -p "$ANDROID_AVD_HOME"
 echo no | avdmanager create avd -n ciReceiver -k "$image"
@@ -10,7 +10,7 @@ echo no | avdmanager create avd -n ciReceiver -k "$image"
     -no-audio -gpu software -port 5570 > "$RUNNER_TEMP/emulator.log" 2>&1 &
 serial=emulator-5570
 trap 'adb -s "$serial" emu kill || true' EXIT
-./gradlew assembleRelease -PreceiverAbi=x86_64 --no-daemon
+./gradlew assembleRelease --no-daemon
 # Ephemeral CI key, never used for distributed APKs.
 key="$RUNNER_TEMP/smoke.p12"
 keytool -genkeypair -alias smoke -keystore "$key" -storepass ephemeral -keyalg RSA \

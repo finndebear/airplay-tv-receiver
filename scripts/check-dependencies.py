@@ -3,9 +3,42 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
+import re
 import urllib.request
+import xml.etree.ElementTree as ET
 from zipfile import ZipFile
+
+
+def licenses(group, name, version):
+    """Resolve declarations from the POM Gradle fetched, including inherited licenses."""
+    cache = Path(os.environ.get('GRADLE_USER_HOME', Path.home() / '.gradle'))
+    seen = set()
+    while (group, name, version) not in seen:
+        seen.add((group, name, version))
+        if not all(re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.+-]*', s) for s in (group, name, version)):
+            break
+        folder = cache / 'caches/modules-2/files-2.1' / group / name / version
+        paths = list(folder.glob(f'*/{name}-{version}.pom'))
+        if len(paths) != 1:
+            raise ValueError(f'Expected one Gradle POM for {group}:{name}:{version}, found {len(paths)}')
+        root = ET.parse(paths[0])
+        entries = []
+        for item in root.findall('./{*}licenses/{*}license'):
+            label = item.findtext('{*}name', '').strip()
+            if not label:
+                continue
+            declaration = dict(name=label)
+            url = item.findtext('{*}url', '').strip()
+            if url.startswith(('https://', 'http://')):
+                declaration['url'] = url
+            entries.append(dict(license=declaration))
+        if entries:
+            return entries
+        group, name, version = (root.findtext('./{*}parent/{*}' + k, '').strip()
+                                for k in ('groupId', 'artifactId', 'version'))
+    raise ValueError(f'No license declared in POM chain: {sorted(seen)}')
 
 
 def inventory(apk, coordinates):
@@ -13,15 +46,12 @@ def inventory(apk, coordinates):
     for line in coordinates.read_text().splitlines():
         group, name, version = line.split(':')
         components.append(dict(type='library', group=group, name=name, version=version,
+                               licenses=licenses(group, name, version),
                                purl=f'pkg:maven/{group}/{name}@{version}'))
         queries.append(dict(package=dict(ecosystem='Maven', name=f'{group}:{name}'), version=version))
     with ZipFile(apk) as archive:
-        native = sorted(x for x in archive.namelist() if x.startswith('lib/') and x.endswith('.so'))
-        if bool(native) != any(x['name'] == 'libvlc-all' for x in components):
-            raise ValueError('Run receiverDependencies and assembleRelease with the same build properties')
-        for path in native:
-            digest = hashlib.sha256(archive.read(path)).hexdigest()
-            components.append(dict(type='file', name=path, hashes=[dict(alg='SHA-256', content=digest)]))
+        if any(x.startswith('lib/') or x.endswith('.so') for x in archive.namelist()):
+            raise ValueError('Unexpected native code in receiver')
     if not queries:
         raise ValueError('Empty dependency inventory')
     return components, queries
@@ -41,7 +71,7 @@ def check_osv(queries):
         if answer.get('vulns') or answer.get('next_page_token'):
             print(query['package']['name'], query['version'], [v['id'] for v in answer.get('vulns', [])])
             matches += 1
-    print(f'OSV found matches for {matches} of {len(results)} Maven artifacts. Native internals excluded.')
+    print(f'OSV found matches for {matches} of {len(results)} Maven artifacts.')
     if matches:
         raise SystemExit(1)
 
@@ -54,7 +84,10 @@ if __name__ == '__main__':
     reports = Path('app/build/reports')
     components, queries = inventory(args.apk, reports / 'receiver-dependencies.txt')
     output = reports / (args.apk.stem + '.cdx.json')
-    bom = dict(bomFormat='CycloneDX', specVersion='1.6', version=1, components=components)
+    artifact = dict(type='application', name='com.airplay.android',
+                    hashes=[dict(alg='SHA-256', content=hashlib.sha256(args.apk.read_bytes()).hexdigest())])
+    bom = dict(bomFormat='CycloneDX', specVersion='1.6', version=1,
+               metadata=dict(component=artifact), components=components)
     output.write_text(json.dumps(bom, indent=2) + '\n')
     print(f'{len(components)} components in {output}')
     if args.osv:

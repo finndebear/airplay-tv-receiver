@@ -11,22 +11,18 @@ public class SessionLifecycleTest {
  private Field field(Class<?> c,String name)throws Exception{Field f=c.getDeclaredField(name);f.setAccessible(true);return f;}
  @Test public void probeAndOldConnectionCannotStopActiveReceiver()throws Exception{
   RtspControlServer server=new RtspControlServer(0,0,sink);
-  Class<?> type=Class.forName("com.airplay.android.server.RtspControlServer$RtspHandler");
-  Constructor<?> ctor=type.getDeclaredConstructor(RtspControlServer.class,AirPlay.class);ctor.setAccessible(true);
-  ChannelHandler owner=(ChannelHandler)ctor.newInstance(server,new AirPlay());
+  ChannelHandler owner=server.new RtspHandler(new AirPlay());
   EmbeddedChannel active=new EmbeddedChannel(owner);
   field(RtspControlServer.class,"owner").set(server,owner);
   MirroringReceiver receiver=new MirroringReceiver(0,new AirPlay(),sink);
   field(RtspControlServer.class,"mirroringReceiver").set(server,receiver);
-  EmbeddedChannel probe=new EmbeddedChannel((ChannelHandler)ctor.newInstance(server,new AirPlay()));
+  EmbeddedChannel probe=new EmbeddedChannel(server.new RtspHandler(new AirPlay()));
   probe.finishAndReleaseAll();assertFalse(field(MirroringReceiver.class,"stopping").getBoolean(receiver));
   active.finishAndReleaseAll();assertTrue(field(MirroringReceiver.class,"stopping").getBoolean(receiver));
  }
  @Test public void malformedSetupDoesNotReserveTheOnlySession() throws Exception {
   RtspControlServer server=new RtspControlServer(0,0,sink);
-  Class<?> type=Class.forName("com.airplay.android.server.RtspControlServer$RtspHandler");
-  Constructor<?> ctor=type.getDeclaredConstructor(RtspControlServer.class,AirPlay.class);ctor.setAccessible(true);
-  EmbeddedChannel channel=new EmbeddedChannel((ChannelHandler)ctor.newInstance(server,new AirPlay()));
+  EmbeddedChannel channel=new EmbeddedChannel(server.new RtspHandler(new AirPlay()));
   channel.writeInbound(new io.netty.handler.codec.http.DefaultFullHttpRequest(
     io.netty.handler.codec.rtsp.RtspVersions.RTSP_1_0,io.netty.handler.codec.rtsp.RtspMethods.SETUP,"rtsp://receiver/session",
     io.netty.buffer.Unpooled.wrappedBuffer(new byte[]{1,2,3})));
@@ -43,26 +39,34 @@ public class SessionLifecycleTest {
   receiver.stop();worker.join(3500);
   assertFalse("receiver must terminate even when stopped before accept",worker.isAlive());
  }
- @Test public void dlnaBlocksAirPlayAndAnInvalidRetryReleasesItsReservation() throws Exception {
-  Object dlna=new Object(), next=new Object();
-  assertTrue(PlaybackSession.get().acquire(dlna));
+ private static int setup(EmbeddedChannel channel) {
+  channel.writeInbound(new io.netty.handler.codec.http.DefaultFullHttpRequest(
+    io.netty.handler.codec.rtsp.RtspVersions.RTSP_1_0,io.netty.handler.codec.rtsp.RtspMethods.SETUP,"rtsp://receiver/session",
+    io.netty.buffer.Unpooled.wrappedBuffer(new byte[]{1,2,3})));
+  io.netty.handler.codec.http.FullHttpResponse response=channel.readOutbound();
+  try {return response.status().code();} finally {response.release();}
+ }
+
+ @Test public void secondSenderWaitsForDisconnectAndFailedSetupReleasesOwnership() {
   RtspControlServer server=new RtspControlServer(0,0,sink);
-  Class<?> type=Class.forName("com.airplay.android.server.RtspControlServer$RtspHandler");
-  Constructor<?> ctor=type.getDeclaredConstructor(RtspControlServer.class,AirPlay.class);ctor.setAccessible(true);
-  EmbeddedChannel channel=new EmbeddedChannel((ChannelHandler)ctor.newInstance(server,new AirPlay()));
+  AirPlay valid=new AirPlay() {
+   @Override public com.github.serezhka.jap2lib.rtsp.MediaStreamInfo rtspGetMediaStreamInfo(java.io.InputStream in){return null;}
+   @Override public void rtspSetupEncryption(java.io.InputStream in){}
+  };
+  EmbeddedChannel first=new EmbeddedChannel(server.new RtspHandler(valid));
+  EmbeddedChannel probe=new EmbeddedChannel(server.new RtspHandler(new AirPlay()));
+  EmbeddedChannel next=new EmbeddedChannel(server.new RtspHandler(valid));
   try {
-   for(int expected:new int[]{453,400}) {
-    channel.writeInbound(new io.netty.handler.codec.http.DefaultFullHttpRequest(
-     io.netty.handler.codec.rtsp.RtspVersions.RTSP_1_0,io.netty.handler.codec.rtsp.RtspMethods.SETUP,"rtsp://receiver/session",
-     io.netty.buffer.Unpooled.wrappedBuffer(new byte[]{1,2,3})));
-    io.netty.handler.codec.http.FullHttpResponse response=channel.readOutbound();
-    try {assertEquals(expected,response.status().code());}
-    finally {response.release();}
-    PlaybackSession.get().release(dlna);
-   }
-   assertTrue(PlaybackSession.get().acquire(next));
+   assertEquals(200,setup(first));
+   assertEquals(453,setup(probe));
+   assertEquals(453,setup(next));
+   first.close();
+   assertEquals(400,setup(probe));
+   assertEquals(200,setup(next));
+   probe.close();
+   assertEquals(200,setup(next));
   } finally {
-   channel.finishAndReleaseAll();PlaybackSession.get().release(dlna);PlaybackSession.get().release(next);
+   first.finishAndReleaseAll();probe.finishAndReleaseAll();next.finishAndReleaseAll();
   }
  }
 }

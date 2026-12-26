@@ -5,10 +5,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.util.Log;
 
-/**
- * Starts the receiver after a reboot so AirPlay and DLNA advertising survive power cycles -
- * the whole point of the persistent service is that nobody has to open the app first.
- */
+/** Restore AirPlay discovery after reboot when enabled. */
 public class BootReceiver extends BroadcastReceiver {
 
     private static final String TAG = "BootReceiver";

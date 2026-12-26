@@ -11,6 +11,18 @@ final class ReceiverSettings {
         return context.getSharedPreferences("receiver", Context.MODE_PRIVATE);
     }
 
+    // Upgrades may contain legacy address-based entries. Keep verified sender keys only.
+    static void cleanTrustedSenders(Context context) {
+        SharedPreferences settings = prefs(context);
+        java.util.Set<String> keys = new java.util.HashSet<>(
+                settings.getStringSet("trusted", java.util.Collections.emptySet()));
+        if (keys.removeIf(id -> !isSenderKey(id))) settings.edit().putStringSet("trusted", keys).apply();
+    }
+
+    static boolean isSenderKey(String id) {
+        return id != null && id.matches("[a-fA-F0-9]{64}");
+    }
+
     static boolean stopped(Context context) {
         return prefs(context).getBoolean("stopped", false);
     }

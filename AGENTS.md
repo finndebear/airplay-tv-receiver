@@ -27,25 +27,25 @@ This checkout belongs to the **stpork** fork. Work on `develop`. The release bra
 ## Development and acceptance
 
 - Implement, test and commit on `develop`. When asked to push, use `git push origin develop`. For a PR within the fork, specify `--repo stpork/airplay-tv-receiver` explicitly. GitHub may otherwise target the parent repository.
-- To integrate the original project, fetch `upstream`, review `git log --left-right --oneline develop...upstream/main`, then merge `upstream/main` into `develop`. Resolve conflicts preserving both sets of fixes. Recheck the single-session rule and both media paths.
+- To integrate the original project, fetch `upstream`, review `git log --left-right --oneline develop...upstream/main`, then merge `upstream/main` into `develop`. Resolve conflicts preserving both sets of fixes. Recheck the single-session rule and both AirPlay audio and video.
 - Present the tested commit for acceptance. Passing CI alone does not grant acceptance. Keep `main` unchanged until the owner explicitly accepts the changes. If new commits land, verify which revision was accepted.
 - After acceptance, promote the accepted revision from `develop` to **`origin/main`**. Check the target belongs to stpork. If `main` has moved independently, integrate it in `develop` and retest before promotion. Keep both branches' history connected.
 - Build test APKs on `develop` as needed. Only tag, sign for distribution and publish a release from the accepted commit on `main` when requested. Verify the version code and name in `app/build.gradle` and the commit on `origin/main`. Do not push to `upstream`.
 
 ## Build and verification
 
-Use the Gradle wrapper, JDK 21 and the SDK/NDK versions in [README.md](README.md#release-builds). Set `ANDROID_HOME` or use an ignored `local.properties`. An unsigned build works without release credentials.
+Use the Gradle wrapper, JDK 21 and the SDK versions in [README.md](README.md#release-builds). Set `ANDROID_HOME` or use an ignored `local.properties`. An unsigned build works without release credentials.
 
 ```sh
 ./gradlew testDebugUnitTest lintRelease assembleRelease receiverDependencies
 git diff --check
 ```
 
-Follow the [APK checks](README.md#release-builds) before switching variants. For packaging, dependency or shared code changes, also run `./gradlew testDebugUnitTest assembleRelease -PairplayOnly=true` and verify the lean APK. The next build overwrites the preceding variant's output. CI checks the minified APK on an emulator. For documentation changes, check links and commands in a fresh clone.
+Run the [APK checks](README.md#release-builds). This fork is exclusively an AirPlay receiver. Keep a single portable APK and preserve this scope when merging upstream. CI checks the minified APK on an emulator. For documentation changes, check links and commands in a fresh clone.
 
 ## Receiver constraints
 
-- One screen can have one owner. A paused DLNA session retains the screen. Test busy responses, disconnect, reconnect, HOME and resume.
-- Preserve black fullscreen letterboxing, D-pad navigation, Bonjour/SSDP discovery, hardware H.264 and AAC-ELD. The advertised maximum is 1080p60. In minimum-delay mode, video must never wait for audio.
+- One screen can have one owner. A second AirPlay sender must wait for the active session to end. Test busy responses, disconnect, reconnect, HOME and resume.
+- Preserve black fullscreen letterboxing, D-pad navigation, Bonjour discovery, hardware H.264 and AAC-ELD. The advertised maximum is 1080p60. In minimum-delay mode, video must never wait for audio.
 - For timing changes, use an authorized TV selected by `adb -s` and a moving Mac display with continuous sound. Compare early and late intervals in [diagnostics](README.md#diagnostics). Report drops, underruns, audio concealment and queue growth. Decoder timings alone cannot establish physical cursor latency.
 - Keep keys, signing settings, APKs, R8 mappings, reports, traces, device addresses and recordings out of Git. Stage specific files and inspect `git diff --cached`. Keep release logging at warning/error level.

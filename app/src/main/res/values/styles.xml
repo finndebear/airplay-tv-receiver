@@ -7,12 +7,4 @@
         <item name="android:navigationBarColor">#000000</item>
         <item name="android:windowFullscreen">true</item>
     </style>
-
-    <!-- DLNA playback takes the whole screen, pure black behind the video -->
-    <style name="DlnaPlayerTheme" parent="android:style/Theme.Material.NoActionBar">
-        <item name="android:windowBackground">#000000</item>
-        <item name="android:windowNoTitle">true</item>
-        <item name="android:windowFullscreen">true</item>
-        <item name="android:windowContentTransitions">false</item>
-    </style>
 </resources>

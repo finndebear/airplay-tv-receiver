@@ -53,8 +53,7 @@ public class RtspControlServer {
     private DefaultEventExecutorGroup sessions;
 
     /**
-     * Audio and video belong to the same control connection. PlaybackSession arbitrates
-     * ownership of the one TV screen across AirPlay and DLNA.
+     * One control connection owns both audio and video until teardown or disconnect.
      *
      * <p>They have to be held onto rather than left to their threads, because each one owns a
      * socket and the audio one an AAC decoder as well. MediaCodec instances are a device wide
@@ -113,7 +112,6 @@ public class RtspControlServer {
         if (sessions != null) sessions.shutdownGracefully(0, 5, TimeUnit.SECONDS).syncUninterruptibly();
         if (bossGroup != null) bossGroup.shutdownGracefully(0, 5, java.util.concurrent.TimeUnit.SECONDS).syncUninterruptibly();
         synchronized (sessionLock) {
-            com.airplay.android.PlaybackSession.get().release(owner);
             owner = null;
         }
         endVideo();
@@ -173,7 +171,7 @@ public class RtspControlServer {
         return (float) Math.pow(10.0, Math.max(db, MIN_DB) / 20.0);
     }
 
-    private class RtspHandler extends io.netty.channel.SimpleChannelInboundHandler<FullHttpRequest> {
+    final class RtspHandler extends io.netty.channel.SimpleChannelInboundHandler<FullHttpRequest> {
 
         private final AirPlay airPlay;
         private long activityNs;
@@ -221,7 +219,6 @@ public class RtspControlServer {
                     owner = null;
                     endVideo();
                     endAudio();
-                    com.airplay.android.PlaybackSession.get().release(this);
                 }
             }
             super.channelInactive(ctx);
@@ -329,12 +326,8 @@ public class RtspControlServer {
                 if (owner != null && owner != this) {
                     return response.setStatus(RtspResponseStatuses.NOT_ENOUGH_BANDWIDTH);
                 }
-                if (!com.airplay.android.PlaybackSession.get().acquire(this)) {
-                    return response.setStatus(RtspResponseStatuses.NOT_ENOUGH_BANDWIDTH);
-                }
                 owner = this;
             }
-
 
             InetAddress local = address(ctx.channel().localAddress());
             InetAddress peer = address(ctx.channel().remoteAddress());
@@ -479,7 +472,6 @@ public class RtspControlServer {
                     owner = null;
                     volumeDb = 0f;
                     com.airplay.android.AudioOutput.end();
-                    com.airplay.android.PlaybackSession.get().release(this);
                 }
             }
         }

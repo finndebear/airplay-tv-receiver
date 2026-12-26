@@ -417,7 +417,7 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
         btnToggle.setText(R.string.btn_start);
     }
 
-    /** Overlay permission is what lets a cast or mirror open its screen from the background. */
+    /** Overlay permission is what lets a mirror session open its screen from the background. */
     private void updateOverlayButton() {
         boolean granted = Settings.canDrawOverlays(this);
         btnOverlay.setVisibility(granted ? View.GONE : View.VISIBLE);
