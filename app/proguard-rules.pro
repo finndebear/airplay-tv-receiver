@@ -4,9 +4,7 @@
 # Curve25519 BEST discovers providers by their class name.
 -keep class org.whispersystems.curve25519.** { *; }
 -dontwarn org.conscrypt.**
--dontwarn org.bouncycastle.**
 -dontwarn org.apache.logging.**
--dontwarn org.slf4j.impl.StaticLoggerBinder
 -assumenosideeffects class android.util.Log {
     public static int v(...);
     public static int d(...);
@@ -48,3 +46,25 @@
 # Its AAR does not supply consumer keep rules; these names must survive release shrinking.
 -keep class org.videolan.libvlc.** { *; }
 -keep,allowshrinking,allowobfuscation class com.airplay.android.server.RtspControlServer$RtspHandler { *; }
+
+# Netty 4.2 has optional desktop-JVM integrations, guarded by its Android checks.
+# Android does not expose JFR, the Java module system or the foreign-memory API.
+-assumevalues class io.netty.util.internal.PlatformDependent {
+    public static boolean isJfrEnabled() return false;
+}
+-dontwarn java.lang.Module
+-dontwarn java.lang.ProcessHandle
+-dontwarn java.lang.foreign.**
+-dontwarn java.lang.management.**
+-dontwarn jdk.jfr.**
+# SLF4J 2 discovers this release backend through ServiceLoader.
+-keep class org.slf4j.jul.JULServiceProvider { public <init>(); }
+# Netty isolates signature-polymorphic VarHandle calls for older ART verifiers.
+# Inlining/merging them into unrelated utility classes causes VerifyError on Fire OS.
+# Preserve that boundary while still allowing unused classes to be removed.
+-keep,allowshrinking,allowobfuscation class io.netty.buffer.VarHandleByteBufferAccess { *; }
+-keep,allowshrinking,allowobfuscation class io.netty.util.internal.VarHandleFactory { *; }
+# The Netty allocator locates this Java-8/Android memory-fence fallback by name.
+-keepclassmembers class io.netty.util.concurrent.ConcurrentSkipListIntObjMultimap {
+    private static void acquireFenceFallback();
+}

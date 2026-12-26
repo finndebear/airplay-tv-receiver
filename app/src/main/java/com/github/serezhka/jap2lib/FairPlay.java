@@ -1,6 +1,5 @@
 package com.github.serezhka.jap2lib;
 
-import net.i2p.crypto.eddsa.Utils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 

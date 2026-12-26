@@ -3,12 +3,15 @@ package com.github.serezhka.jap2lib;
 import com.dd.plist.BinaryPropertyListWriter;
 import com.dd.plist.NSObject;
 import com.dd.plist.PropertyListParser;
-import net.i2p.crypto.eddsa.EdDSAEngine;
-import net.i2p.crypto.eddsa.EdDSAPublicKey;
-import net.i2p.crypto.eddsa.KeyPairGenerator;
-import net.i2p.crypto.eddsa.Utils;
-import net.i2p.crypto.eddsa.spec.EdDSANamedCurveTable;
-import net.i2p.crypto.eddsa.spec.EdDSAPublicKeySpec;
+import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters;
+import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters;
+import org.bouncycastle.crypto.signers.Ed25519Signer;
+import org.bouncycastle.crypto.util.PrivateKeyFactory;
+import org.bouncycastle.crypto.util.PrivateKeyInfoFactory;
+import org.bouncycastle.asn1.pkcs.PrivateKeyInfo;
+import org.bouncycastle.crypto.util.PublicKeyFactory;
+import org.bouncycastle.crypto.util.SubjectPublicKeyInfoFactory;
+import org.bouncycastle.util.encoders.Hex;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.whispersystems.curve25519.Curve25519;
@@ -39,7 +42,25 @@ class Pairing {
      * paying it once keeps it off every handshake. The reference implementation likewise holds a
      * single server keypair.
      */
-    private static volatile KeyPair serverKeyPair;
+    private static volatile Identity serverKeyPair;
+
+    private static final class Identity {
+        final Ed25519PrivateKeyParameters privateKey;
+        final Ed25519PublicKeyParameters publicKey;
+
+        Identity(Ed25519PrivateKeyParameters privateKey) {
+            this.privateKey = privateKey;
+            this.publicKey = privateKey.generatePublicKey();
+        }
+    }
+
+    private static byte[] encodedPublicKey(Identity identity) {
+        try {
+            return SubjectPublicKeyInfoFactory.createSubjectPublicKeyInfo(identity.publicKey).getEncoded();
+        } catch (IOException e) {
+            throw new IllegalStateException("Could not encode receiver public identity", e);
+        }
+    }
 
     private static String receiverName = "AirPlay Receiver";
 
@@ -51,14 +72,22 @@ class Pairing {
             try (java.io.DataInputStream in = new java.io.DataInputStream(new java.io.FileInputStream(identity))) {
                 byte[] privateBytes = new byte[in.readUnsignedShort()]; in.readFully(privateBytes);
                 byte[] publicBytes = new byte[in.readUnsignedShort()]; in.readFully(publicBytes);
-                serverKeyPair = new KeyPair(new EdDSAPublicKey(new java.security.spec.X509EncodedKeySpec(publicBytes)),
-                        new net.i2p.crypto.eddsa.EdDSAPrivateKey(new java.security.spec.PKCS8EncodedKeySpec(privateBytes)));
+                Ed25519PrivateKeyParameters privateKey = (Ed25519PrivateKeyParameters) PrivateKeyFactory.createKey(privateBytes);
+                Ed25519PublicKeyParameters publicKey = (Ed25519PublicKeyParameters) PublicKeyFactory.createKey(publicBytes);
+                if (!Arrays.equals(privateKey.generatePublicKey().getEncoded(), publicKey.getEncoded())) {
+                    throw new IOException("Receiver identity key pair does not match");
+                }
+                serverKeyPair = new Identity(privateKey);
             }
         } else {
-            KeyPair generated = new KeyPairGenerator().generateKeyPair();
+            Identity generated = new Identity(new Ed25519PrivateKeyParameters(new SecureRandom()));
             java.io.File temporary = new java.io.File(directory, "airplay-identity.tmp");
             try (java.io.DataOutputStream out = new java.io.DataOutputStream(new java.io.FileOutputStream(temporary))) {
-                byte[] priv = generated.getPrivate().getEncoded(), pub = generated.getPublic().getEncoded();
+                PrivateKeyInfo privateInfo = PrivateKeyInfoFactory.createPrivateKeyInfo(generated.privateKey);
+                // Preserve the former PKCS8 version-0 encoding, including for downgrades.
+                byte[] priv = new PrivateKeyInfo(privateInfo.getPrivateKeyAlgorithm(),
+                        privateInfo.parsePrivateKey()).getEncoded();
+                byte[] pub = SubjectPublicKeyInfoFactory.createSubjectPublicKeyInfo(generated.publicKey).getEncoded();
                 out.writeShort(priv.length); out.write(priv); out.writeShort(pub.length); out.write(pub);
             }
             if (!temporary.renameTo(identity)) throw new IOException("Could not save receiver identity");
@@ -66,10 +95,10 @@ class Pairing {
         }
     }
 
-    static String publicKeyHex() { return Utils.bytesToHex(((EdDSAPublicKey) serverKeyPair().getPublic()).getAbyte()); }
-    static String identityId() { return java.util.UUID.nameUUIDFromBytes(serverKeyPair().getPublic().getEncoded()).toString(); }
+    static String publicKeyHex() { return Hex.toHexString(serverKeyPair().publicKey.getEncoded()); }
+    static String identityId() { return java.util.UUID.nameUUIDFromBytes(encodedPublicKey(serverKeyPair())).toString(); }
 
-    private final KeyPair keyPair;
+    private final Identity keyPair;
 
     private byte[] edTheirs;
     private byte[] ecdhOurs;
@@ -82,13 +111,13 @@ class Pairing {
         this.keyPair = serverKeyPair();
     }
 
-    private static KeyPair serverKeyPair() {
-        KeyPair local = serverKeyPair;
+    private static Identity serverKeyPair() {
+        Identity local = serverKeyPair;
         if (local == null) {
             synchronized (Pairing.class) {
                 local = serverKeyPair;
                 if (local == null) {
-                    local = new KeyPairGenerator().generateKeyPair();
+                    local = new Identity(new Ed25519PrivateKeyParameters(new SecureRandom()));
                     serverKeyPair = local;
                 }
             }
@@ -113,7 +142,7 @@ class Pairing {
     }
 
     void pairSetup(OutputStream out) throws IOException {
-        out.write(((EdDSAPublicKey) keyPair.getPublic()).getAbyte());
+        out.write(keyPair.publicKey.getEncoded());
     }
 
     @SuppressWarnings("ResultOfMethodCallIgnored")
@@ -143,9 +172,10 @@ class Pairing {
             System.arraycopy(ecdhOurs, 0, dataToSign, 0, 32);
             System.arraycopy(ecdhTheirs, 0, dataToSign, 32, 32);
 
-            EdDSAEngine edDSAEngine = new EdDSAEngine();
-            edDSAEngine.initSign(keyPair.getPrivate());
-            byte[] signature = edDSAEngine.signOneShot(dataToSign);
+            Ed25519Signer signer = new Ed25519Signer();
+            signer.init(true, keyPair.privateKey);
+            signer.update(dataToSign, 0, dataToSign.length);
+            byte[] signature = signer.generateSignature();
 
             byte[] encryptedSignature = aesCtr128Encrypt.doFinal(signature);
 
@@ -171,16 +201,15 @@ class Pairing {
             System.arraycopy(ecdhTheirs, 0, sigMessage, 0, 32);
             System.arraycopy(ecdhOurs, 0, sigMessage, 32, 32);
 
-            EdDSAEngine edDSAEngine = new EdDSAEngine();
-            EdDSAPublicKey edDSAPublicKey = new EdDSAPublicKey(new EdDSAPublicKeySpec(edTheirs, EdDSANamedCurveTable.getByName(EdDSANamedCurveTable.ED_25519)));
-            edDSAEngine.initVerify(edDSAPublicKey);
-
-            pairVerified = edDSAEngine.verifyOneShot(sigMessage, sigBuffer);
+            Ed25519Signer verifier = new Ed25519Signer();
+            verifier.init(false, new Ed25519PublicKeyParameters(edTheirs, 0));
+            verifier.update(sigMessage, 0, sigMessage.length);
+            pairVerified = verifier.verifySignature(sigBuffer);
             log.info("Pair verified: " + pairVerified);
         }
     }
 
-    String senderIdentity() { return pairVerified && edTheirs != null ? Utils.bytesToHex(edTheirs) : null; }
+    String senderIdentity() { return pairVerified && edTheirs != null ? Hex.toHexString(edTheirs) : null; }
 
     boolean isPairVerified() {
         return pairVerified;

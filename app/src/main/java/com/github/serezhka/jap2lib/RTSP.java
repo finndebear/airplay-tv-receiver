@@ -7,7 +7,6 @@ import com.dd.plist.NSDictionary;
 import com.github.serezhka.jap2lib.rtsp.AudioStreamInfo;
 import com.github.serezhka.jap2lib.rtsp.MediaStreamInfo;
 import com.github.serezhka.jap2lib.rtsp.VideoStreamInfo;
-import net.i2p.crypto.eddsa.Utils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 

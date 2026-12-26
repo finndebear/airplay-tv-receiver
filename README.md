@@ -60,7 +60,7 @@ GPL-3.0 License. Based on [GodMingFeng/airplay-android](https://github.com/GodMi
 
 ### Building a release
 
-Use JDK 17 and Android SDK 33, then run:
+Use JDK 21, Android SDK Platform 37, Build Tools 37.0.0 and NDK 30.0.16248370. The checked-in wrapper runs Gradle 9.9.4 (AGP 9.5.3). Then run:
 
 ```sh
 ./gradlew testDebugUnitTest lintRelease assembleRelease

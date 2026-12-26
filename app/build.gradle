@@ -12,7 +12,9 @@ if (useReleaseKeystore) {
 
 android {
     namespace 'com.airplay.android'
-    compileSdk 33
+    compileSdk 37
+    buildToolsVersion "37.0.0"
+    ndkVersion "30.0.16248370"
 
     signingConfigs {
         if (useReleaseKeystore) {
@@ -29,8 +31,8 @@ android {
         applicationId "com.airplay.android"
         minSdk 26
         targetSdk 33
-        versionCode 6
-        versionName "1.5"
+        versionCode 7
+        versionName "1.5.1"
 
         // libVLC ships binaries for every ABI; the receivers this app targets are arm64 TVs,
         // so dropping the others keeps the APK at a fraction of the size
@@ -66,7 +68,7 @@ android {
         }
     }
 
-    packagingOptions {
+    packaging {
         resources {
             merges += ['META-INF/LICENSE*', 'META-INF/NOTICE*']
             excludes += ['META-INF/services/reactor.blockhound.integration.BlockHoundIntegration', 'META-INF/DEPENDENCIES',
@@ -77,22 +79,76 @@ android {
 }
 
 dependencies {
-    implementation 'androidx.appcompat:appcompat:1.6.1'
+    implementation 'androidx.appcompat:appcompat:1.8.0'
 
     // java-airplay-lib dependencies
-    implementation 'org.jmdns:jmdns:3.5.7'
-    implementation 'net.i2p.crypto:eddsa:0.3.0'
+    implementation 'org.jmdns:jmdns:3.6.5'
+    implementation 'org.bouncycastle:bcprov-jdk18on:1.87'
     implementation 'org.whispersystems:curve25519-java:0.5.0'
-    implementation 'com.googlecode.plist:dd-plist:1.23'
-    implementation 'org.slf4j:slf4j-api:1.7.36'
-    debugImplementation 'org.slf4j:slf4j-simple:1.7.36'
-    releaseImplementation 'org.slf4j:slf4j-jdk14:1.7.36'
+    implementation 'com.googlecode.plist:dd-plist:1.32.0'
+    implementation 'org.slf4j:slf4j-api:2.0.20'
+    debugImplementation 'org.slf4j:slf4j-simple:2.0.20'
+    releaseImplementation 'org.slf4j:slf4j-jdk14:2.0.20'
 
     // Netty for RTSP server
-    implementation 'io.netty:netty-codec-http:4.1.94.Final'
+    implementation platform('io.netty:netty-bom:4.2.22.Final')
+    implementation 'io.netty:netty-codec-http'
 
     // Full-featured playback for DLNA casts (AVI/XviD/MKV and friends the platform player chokes on)
-    implementation 'org.videolan.android:libvlc-all:3.6.2'
+    implementation 'org.videolan.android:libvlc-all:3.7.8'
 
     testImplementation 'junit:junit:4.13.2'
+
+    // Pin transitive runtime libraries to stable versions validated with minSdk 26.
+    constraints {
+        implementation 'androidx.activity:activity:1.13.1'
+        implementation 'androidx.annotation:annotation-experimental:1.6.0'
+        implementation 'androidx.annotation:annotation-jvm:1.11.0'
+        implementation 'androidx.asynclayoutinflater:asynclayoutinflater:1.1.0'
+        implementation 'androidx.collection:collection-jvm:1.7.0'
+        implementation 'androidx.compose.runtime:runtime-annotation-android:1.13.1'
+        implementation 'androidx.concurrent:concurrent-futures:1.3.0'
+        implementation 'androidx.coordinatorlayout:coordinatorlayout:1.4.0'
+        implementation 'androidx.core:core-ktx:1.20.0'
+        implementation 'androidx.core:core:1.20.0'
+        implementation 'androidx.customview:customview:1.2.0'
+        implementation 'androidx.documentfile:documentfile:1.1.0'
+        implementation 'androidx.drawerlayout:drawerlayout:1.2.0'
+        implementation 'androidx.emoji2:emoji2-views-helper:1.7.0'
+        implementation 'androidx.emoji2:emoji2:1.7.0'
+        implementation 'androidx.fragment:fragment:1.9.2'
+        implementation 'androidx.lifecycle:lifecycle-common:2.11.1'
+        implementation 'androidx.lifecycle:lifecycle-livedata-core:2.11.1'
+        implementation 'androidx.lifecycle:lifecycle-livedata:2.11.1'
+        implementation 'androidx.lifecycle:lifecycle-process:2.11.1'
+        implementation 'androidx.lifecycle:lifecycle-runtime:2.11.1'
+        implementation 'androidx.lifecycle:lifecycle-viewmodel-savedstate:2.11.1'
+        implementation 'androidx.lifecycle:lifecycle-viewmodel:2.11.1'
+        implementation 'androidx.loader:loader:1.2.0'
+        implementation 'androidx.localbroadcastmanager:localbroadcastmanager:1.1.0'
+        implementation 'androidx.media:media:1.8.0'
+        implementation 'androidx.navigationevent:navigationevent-android:1.2.0'
+        implementation 'androidx.print:print:1.1.0'
+        implementation 'androidx.profileinstaller:profileinstaller:1.4.1'
+        implementation 'androidx.savedstate:savedstate:1.5.0'
+        implementation 'androidx.slidingpanelayout:slidingpanelayout:1.2.0'
+        implementation 'androidx.startup:startup-runtime:1.2.0'
+        implementation 'androidx.swiperefreshlayout:swiperefreshlayout:1.2.0'
+        implementation 'androidx.tracing:tracing:2.0.5'
+        implementation 'androidx.transition:transition:1.7.2'
+        implementation 'androidx.vectordrawable:vectordrawable-animated:1.2.0'
+        implementation 'androidx.vectordrawable:vectordrawable:1.2.0'
+        implementation 'androidx.versionedparcelable:versionedparcelable:1.2.1'
+        implementation 'androidx.viewpager:viewpager:1.1.0'
+        implementation 'androidx.window:window:1.5.1'
+        implementation 'org.jetbrains.kotlin:kotlin-stdlib-jdk7:2.5.0'
+        implementation 'org.jetbrains.kotlin:kotlin-stdlib-jdk8:2.5.0'
+        implementation 'org.jetbrains.kotlin:kotlin-stdlib:2.5.0'
+        implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0'
+        implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.11.0'
+        implementation 'org.jetbrains.kotlinx:kotlinx-serialization-core-jvm:1.13.0'
+        implementation 'org.jetbrains:annotations:26.1.0'
+        implementation 'org.jspecify:jspecify:1.0.1'
+        testImplementation 'org.hamcrest:hamcrest-core:3.0'
+    }
 }
