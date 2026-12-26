@@ -40,55 +40,24 @@ public class AirPlayBonjour {
         return boundAddress;
     }
 
-    public void start(int airPlayPort, int airTunesPort) throws Exception {
+    public void start(int airPlayPort, int airTunesPort, InetAddress address) throws Exception {
         // Bound to one address rather than JmmDNS, which follows every interface it can find and
         // registers the service once per interface. It then hears its own record as a conflict and
         // publishes a second "name (2)" entry, so the receiver shows up twice on the sender.
-        long t0 = System.currentTimeMillis();
-        InetAddress address = primaryAddress();
         jmdns = JmDNS.create(address, "airplay-" + deviceId);
         boundAddress = address;
         log.info("mDNS bound to {}", address.getHostAddress());
-        log.info("AirPlayPerf: JmDNS.create() took {}ms on {}",
-                System.currentTimeMillis() - t0, address.getHostAddress());
 
-        long t1 = System.currentTimeMillis();
         airPlayService = ServiceInfo.create(serverName + AIRPLAY_SERVICE_TYPE,
                 serverName, airPlayPort, 0, 0, airPlayMDNSProps());
         jmdns.registerService(airPlayService);
         log.info("{} service is registered on port {}", serverName + AIRPLAY_SERVICE_TYPE, airPlayPort);
-        log.info("AirPlayPerf: _airplay registerService took {}ms", System.currentTimeMillis() - t1);
 
-        long t2 = System.currentTimeMillis();
         String airTunesServerName = deviceId + "@" + serverName;
         airTunesService = ServiceInfo.create(airTunesServerName + AIRTUNES_SERVICE_TYPE,
                 airTunesServerName, airTunesPort, 0, 0, airTunesMDNSProps());
         jmdns.registerService(airTunesService);
         log.info("{} service is registered on port {}", airTunesServerName + AIRTUNES_SERVICE_TYPE, airTunesPort);
-        log.info("AirPlayPerf: _raop registerService took {}ms; mDNS total {}ms",
-                System.currentTimeMillis() - t2, System.currentTimeMillis() - t0);
-    }
-
-    /**
-     * Re-announces both AirPlay and RAOP services over mDNS so senders that missed the initial
-     * startup burst (or woke from sleep) discover the receiver immediately.
-     */
-    public void reannounce() {
-        if (jmdns == null || airPlayService == null || airTunesService == null) return;
-        try {
-            jmdns.unregisterAllServices();
-            airPlayService = ServiceInfo.create(serverName + AIRPLAY_SERVICE_TYPE,
-                    serverName, airPlayService.getPort(), 0, 0, airPlayMDNSProps());
-            jmdns.registerService(airPlayService);
-            String airTunesServerName = deviceId + "@" + serverName;
-            airTunesService = ServiceInfo.create(airTunesServerName + AIRTUNES_SERVICE_TYPE,
-                    airTunesServerName, airTunesService.getPort(), 0, 0, airTunesMDNSProps());
-            jmdns.registerService(airTunesService);
-            log.info("mDNS services re-announced on {}",
-                    boundAddress != null ? boundAddress.getHostAddress() : "unknown");
-        } catch (Exception e) {
-            log.warn("Failed to re-announce mDNS services", e);
-        }
     }
 
     public void stop() {
@@ -146,7 +115,7 @@ public class AirPlayBonjour {
         throw new IllegalStateException("No usable IPv4 address to advertise on");
     }
 
-    private Map<String, String> airPlayMDNSProps() {
+    Map<String, String> airPlayMDNSProps() {
         HashMap<String, String> airPlayMDNSProps = new HashMap<>();
         airPlayMDNSProps.put("deviceid", withColons(deviceId));
         airPlayMDNSProps.put("features", "0x5A7FFFF7,0x1E");
@@ -171,7 +140,7 @@ public class AirPlayBonjour {
         return colonised.toString();
     }
 
-    private Map<String, String> airTunesMDNSProps() {
+    Map<String, String> airTunesMDNSProps() {
         HashMap<String, String> airTunesMDNSProps = new HashMap<>();
         airTunesMDNSProps.put("ch", "2");
         airTunesMDNSProps.put("cn", "3");

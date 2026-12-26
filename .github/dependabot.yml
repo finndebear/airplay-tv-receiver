@@ -1,0 +1,21 @@
+version: 2
+updates:
+  - package-ecosystem: gradle
+    directory: /
+    target-branch: develop
+    schedule:
+      interval: weekly
+    groups:
+      androidx:
+        patterns: ["androidx.*"]
+      netty:
+        patterns: ["io.netty:*"]
+      kotlin:
+        patterns: ["org.jetbrains.kotlin*"]
+      slf4j:
+        patterns: ["org.slf4j:*"]
+  - package-ecosystem: github-actions
+    directory: /
+    target-branch: develop
+    schedule:
+      interval: weekly

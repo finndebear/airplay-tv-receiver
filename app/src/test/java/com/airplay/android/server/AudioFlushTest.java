@@ -14,7 +14,7 @@ public class AudioFlushTest {
    public void onAudio(byte[] b,long p){played[0]++;} public void onAudioFormat(int s,int c){}
    public void onSpsPps(byte[] b){}
   };
-  AudioReceiver receiver=new AudioReceiver(new AirPlay(),sink,44100,2,true);
+  AudioReceiver receiver=new AudioReceiver(new AirPlay(),sink,44100,2,null,null);
   Class<?> type=Class.forName("com.airplay.android.server.AudioReceiver$PcmFrame");
   Constructor<?> ctor=type.getDeclaredConstructor(byte[].class,long.class,int.class);ctor.setAccessible(true);
   Object old=ctor.newInstance(new byte[4],1L,0);

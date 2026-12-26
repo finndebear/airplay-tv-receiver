@@ -37,10 +37,10 @@ public class AirPlayServer {
         this.controlServer = new RtspControlServer(airPlayPort, airTunesPort, callback);
     }
 
-    public void start() throws Exception {
+    public void start(java.net.InetAddress address) throws Exception {
         try {
-            controlServer.start();
-            airPlayBonjour.start(airPlayPort, airTunesPort);
+            controlServer.start(address);
+            airPlayBonjour.start(airPlayPort, airTunesPort, address);
             standbyAtAdvertiseMs = standbyTimeMs();
         } catch (Exception | LinkageError failure) {
             stop();
@@ -51,10 +51,6 @@ public class AirPlayServer {
     public java.net.InetAddress getBoundAddress() {
         AirPlayBonjour bonjour = airPlayBonjour;
         return bonjour != null ? bonjour.getBoundAddress() : null;
-    }
-
-    public void reannounce() {
-        airPlayBonjour.reannounce();
     }
 
     /**
@@ -80,13 +76,14 @@ public class AirPlayServer {
      * and the caller has to deal with it.
      */
     public void restartAdvertising() throws Exception {
+        java.net.InetAddress address = getBoundAddress();
         AirPlayBonjour previous = airPlayBonjour;
         if (previous != null) {
             previous.stop();
         }
         AirPlayBonjour fresh = new AirPlayBonjour(serverName, deviceId);
         airPlayBonjour = fresh;
-        fresh.start(airPlayPort, airTunesPort);
+        fresh.start(airPlayPort, airTunesPort, address);
         standbyAtAdvertiseMs = standbyTimeMs();
     }
 

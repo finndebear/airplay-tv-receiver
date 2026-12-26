@@ -30,4 +30,36 @@
     <!-- Shown in the system notification settings for this app -->
     <string name="notification_channel_name">AirPlay Service</string>
     <string name="notification_channel_desc">Keeps AirPlay receiver running</string>
+    <string name="starting">Starting…</string>
+    <string name="no_network">Waiting for the local network</string>
+    <string name="allow_sender">Allow sender?</string>
+    <string name="approve_details">%1$s\nSender %2$s\nReconnect after allowing. DLNA trust is based on the LAN address.</string>
+    <string name="deny">Deny</string>
+    <string name="allow">Allow</string>
+    <string name="receiver_ready">AirPlay %1$s · DLNA %2$s</string>
+    <string name="ready">ready</string>
+    <string name="retrying">retrying</string>
+    <string name="disabled">off</string>
+    <string name="identity_error">identity unavailable, see settings</string>
+    <string name="reset_identity">Reset receiver identity</string>
+    <string name="confirm_identity">Replace the unreadable identity and forget all trusted senders?</string>
+    <string name="receiver_ip">%1$s · %2$s</string>
+    <string name="connected_size">Connected · %1$d×%2$d</string>
+    <string name="need_lan">Press Start to allow local network access</string>
+    <string name="name_hint">Receiver name</string>
+    <string name="delay_hint">Video offset in sync mode (−500 to 500 ms)</string>
+    <string name="approval_hint">Approve unfamiliar senders on this TV</string>
+    <string name="delay_mode">Minimum delay for screen control (disable for movie lip-sync)</string>
+    <string name="receiver_settings">Receiver settings</string>
+    <string name="receiver_diagnostics">Receiver diagnostics</string>
+    <string name="diagnostics">Diagnostics</string>
+    <string name="save">Save</string>
+    <string name="cancel">Cancel</string>
+    <string name="close">Close</string>
+    <string name="copy">Copy</string>
+    <string name="start_boot">Start receiver at boot</string>
+    <string name="trusted_devices">Trusted devices</string>
+    <string name="forget_device">Select a device to forget</string>
+    <string name="notifications">Allow playback and approval notifications</string>
+    <string name="reset_stats">Reset video timing</string>
 </resources>

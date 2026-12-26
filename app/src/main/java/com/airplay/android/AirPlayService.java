@@ -21,20 +21,12 @@ import android.provider.Settings;
 import android.text.TextUtils;
 import android.util.Log;
 
-import com.airplay.android.server.AirPlayServer;
 import com.airplay.android.dlna.DlnaController;
-import com.airplay.android.dlna.DlnaRenderer;
-import com.github.serezhka.jap2lib.AirPlay;
-import com.github.serezhka.jap2lib.AirPlayBonjour;
 
-import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
-import java.util.Objects;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 
 /**
  * Hosts AirPlay and DLNA discovery in the background. Playback UI is opened on demand;
@@ -46,110 +38,93 @@ public class AirPlayService extends Service {
     private static final String CHANNEL_ID = "airplay_channel";
     private static final int NOTIFICATION_ID = 1;
 
-    /**
-     * Start and stop are serialised on one thread that outlives the service instance, because
-     * shutting the Netty groups down takes seconds. Leaving the app and coming straight back
-     * would otherwise start a new instance while the old one is still tearing the server down,
-     * and the new start would be dropped as a duplicate.
-     */
-    private static final String ACTION_REFRESH = "com.airplay.android.action.REFRESH";
+    private ReceiverManager manager;
+    private static volatile boolean running;
+    static volatile boolean visible;
+    static volatile String readiness;
+    private android.media.AudioFocusRequest focusRequest;
+    private final android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
 
-    private static final ExecutorService LIFECYCLE = Executors.newSingleThreadExecutor();
-    private static volatile AirPlayServer sServer;
-    private static volatile DlnaRenderer sDlnaRenderer;
-    /** Application context captured at onCreate for background UI launches and callbacks. */
-    private static Context sAppContext;
-
-    /** Set when the receiver was stopped by hand, so visibility alone does not restart it. */
-    public static volatile boolean userStopped = false;
-
-    /**
-     * The receiver runs permanently once started: both AirPlay and DLNA are useless when they
-     * only exist while the app happens to be on screen (vendor TVs bury it under their home,
-     * screensaver and cast overlays within seconds). Playback surfaces come later - mirroring
-     * pulls the main screen up, a cast opens the player - and that UI launch from a background
-     * service needs the "draw over other apps" permission, which {@link #launchUi} honours.
-     */
     public static void start(Context ctx) {
-        Intent intent = new Intent(ctx, AirPlayService.class);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            ctx.startForegroundService(intent);
-        } else {
-            ctx.startService(intent);
+        if (ReceiverSettings.stopped(ctx) || !ReceiverSettings.canReceive(ctx)) return;
+        try { ctx.startForegroundService(new Intent(ctx, AirPlayService.class)); }
+        catch (IllegalStateException | SecurityException denied) {
+            Log.w(TAG, "Waiting for foreground launch", denied);
         }
     }
 
-    /**
-     * Ensures the receiver is running and visible on the current network: starts it if down,
-     * rebinds if the LAN IP changed since boot, or re-announces mDNS if already on the right IP.
-     */
-    public static void refresh(Context ctx) {
-        Intent intent = new Intent(ctx, AirPlayService.class);
-        intent.setAction(ACTION_REFRESH);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            ctx.startForegroundService(intent);
-        } else {
-            ctx.startService(intent);
-        }
-    }
-
-    public static void stop(Context ctx) {
+    public static void requestStop(Context ctx) {
+        ReceiverSettings.prefs(ctx).edit().putBoolean("stopped", true).apply();
         ctx.stopService(new Intent(ctx, AirPlayService.class));
     }
 
-    /** Receiver screen asking for an immediate stop (the toggle button). */
-    public static void requestStop(Context ctx) {
-        userStopped = true;
-        stop(ctx.getApplicationContext());
-    }
+    public static boolean isRunning() { return running; }
 
-    /** True while the receiver (AirPlay + DLNA) is up; lets the UI notice an outside stop. */
-    public static boolean isRunning() {
-        return sServer != null;
-    }
-
-    /**
-     * Brings receiver UI up from wherever the TV currently is. With the overlay permission the
-     * activity is started right away; without it a tappable notification is posted instead.
-     *
-     * @return true when the activity was started, false when only a notification was offered
-     */
-    public static boolean launchUi(Context ctx, Class<? extends Activity> activity, String title) {
-        Context app = sAppContext != null ? sAppContext
-                : (ctx != null ? ctx.getApplicationContext() : null);
-        if (app == null) return false;
-        if (Settings.canDrawOverlays(app)) {
-            Intent intent = new Intent(app, activity);
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-            try {
-                app.startActivity(intent);
-                return true;
-            } catch (Exception e) {
-                Log.w(TAG, "Background activity start failed, falling back to notification", e);
-            }
+    private void launchUi(Class<? extends Activity> activity, String title) {
+        if (destroyed || (visible && activity == MainActivity.class)) return;
+        Intent open = new Intent(this, activity)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        if (visible || Settings.canDrawOverlays(this)) {
+            try { startActivity(open); return; }
+            catch (RuntimeException denied) { Log.w(TAG, "Waiting for user to open player", denied); }
         }
-        NotificationManager nm = app.getSystemService(NotificationManager.class);
-        if (nm == null) return false;
-        Intent open = new Intent(app, activity);
-        PendingIntent contentIntent = PendingIntent.getActivity(app, activity.hashCode(), open,
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        if (nm == null || !nm.areNotificationsEnabled()) return;
+        PendingIntent content = PendingIntent.getActivity(this, activity.hashCode(), open,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-                ? new Notification.Builder(app, CHANNEL_ID)
-                : new Notification.Builder(app);
-        builder.setContentTitle(title)
-                .setContentText(app.getString(R.string.tap_to_open))
-                .setContentIntent(contentIntent)
-                .setSmallIcon(android.R.drawable.ic_media_play)
-                .setAutoCancel(true);
-        // A separate id from the foreground notification so it does not get overwritten
-        nm.notify(2000, builder.build());
+        nm.notify(2000, new Notification.Builder(this, CHANNEL_ID).setContentTitle(title)
+                .setContentText(getString(R.string.tap_to_open)).setContentIntent(content)
+                .setSmallIcon(android.R.drawable.ic_media_play).setAutoCancel(true)
+                .setTimeoutAfter(30000).build());
+    }
+
+    private boolean approve(String identity, String address) {
+        android.content.SharedPreferences prefs = ReceiverSettings.prefs(this);
+        if (!prefs.getBoolean("approval", false)) return true;
+        if (identity == null) return false;
+        if (prefs.getStringSet("trusted", java.util.Collections.emptySet()).contains(identity)) return true;
+        if (Approval.offer(identity, address)) {
+            sendBroadcast(new Intent(ACTION_STATE).setPackage(getPackageName()));
+            launchUi(MainActivity.class, getString(R.string.allow_sender));
+        }
         return false;
+    }
+
+    private void updateFocus() {
+        boolean needed;
+        synchronized (this) { needed = !destroyed && (audioActive || dlnaActive); }
+        android.media.AudioManager audio = getSystemService(android.media.AudioManager.class);
+        if (audio == null) return;
+        if (!needed && focusRequest != null) {
+            audio.abandonAudioFocusRequest(focusRequest);
+            focusRequest = null;
+            applyFocus(1f);
+        } else if (needed && focusRequest == null) {
+            focusRequest = new android.media.AudioFocusRequest.Builder(android.media.AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(new android.media.AudioAttributes.Builder()
+                            .setUsage(android.media.AudioAttributes.USAGE_MEDIA).build())
+                    .setOnAudioFocusChangeListener(change -> {
+                        if (focusRequest == null || destroyed) return;
+                        applyFocus(change == android.media.AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK
+                                ? 0.2f : change < 0 ? 0f : 1f);
+                    }).build();
+            int result = audio.requestAudioFocus(focusRequest);
+            applyFocus(result == android.media.AudioManager.AUDIOFOCUS_REQUEST_GRANTED ? 1f : 0f);
+        }
+    }
+
+    private void applyFocus(float gain) {
+        AudioOutput.focus(gain);
+        if (BuildConfig.DLNA) DlnaController.get().focus(gain);
     }
 
     public static final String ACTION_STATE = "com.airplay.android.STATE";
     private volatile boolean destroyed;
 
     private void reportState(String state) {
+        if (destroyed) return;
+        readiness = state;
+        updateNotification(state);
         sendBroadcast(new Intent(ACTION_STATE).setPackage(getPackageName()).putExtra("state", state));
     }
 
@@ -165,6 +140,7 @@ public class AirPlayService extends Service {
         updateMediaLocks();
     }
     private synchronized void updateMediaLocks() {
+        main.post(this::updateFocus);
         boolean active = !destroyed && (videoActive || audioActive || dlnaActive);
         if (wifiLock != null) {
             if (active && !wifiLock.isHeld()) wifiLock.acquire();
@@ -190,32 +166,33 @@ public class AirPlayService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
-        sAppContext = getApplicationContext();
         createNotificationChannel();
-        DlnaController.get().setPlaybackListener(this::dlnaState);
+        manager = new ReceiverManager(this, new VideoCallback(), this::reportState);
+        if (BuildConfig.DLNA) DlnaController.get().setHost(new DlnaController.Host() {
+            @Override public void active(boolean active) { dlnaState(active); }
+            @Override public boolean approve(String address) {
+                return AirPlayService.this.approve("DLNA " + address, address);
+            }
+            @Override public void launch(String title) {
+                launchUi(com.airplay.android.dlna.DlnaPlayerActivity.class,
+                        title.isEmpty() ? getString(R.string.dlna_playing) : title);
+            }
+        });
         registerNetworkCallback();
         registerWakeReceiver();
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        String serverName = resolveServiceName(this);
-        String deviceId = resolveDeviceId(this);
-        boolean refresh = intent != null && ACTION_REFRESH.equals(intent.getAction());
+        if (!ReceiverSettings.canReceive(this) || ReceiverSettings.stopped(this)) {
+            stopSelf(startId);
+            return START_NOT_STICKY;
+        }
         startForeground(NOTIFICATION_ID, buildNotification(
-                serverName + (sServer != null ? " · ready" : " · starting")));
-
+                readiness == null ? getString(R.string.starting) : readiness));
+        running = true;
         acquireLocks();
-        DlnaController.get().setHostContext(this);
-        LIFECYCLE.submit(() -> {
-            if (destroyed || userStopped) return;
-            if (refresh && sServer != null) {
-                reannounceOrRestart(serverName, deviceId);
-            } else {
-                startServer(serverName, deviceId);
-            }
-        });
-        // Stick around: the system restarts the receiver if it kills the process for memory
+        requestRefresh();
         return START_STICKY;
     }
 
@@ -229,14 +206,14 @@ public class AirPlayService extends Service {
      */
     static String resolveServiceName(Context context) {
         String custom = context.getSharedPreferences("receiver", MODE_PRIVATE).getString("name", "");
-        if (!custom.trim().isEmpty()) return custom.trim();
-        return resolveBaseName(context) + " " + context.getString(R.string.airplay_name_suffix);
+        if (!custom.trim().isEmpty()) return ReceiverSettings.name(custom);
+        return ReceiverSettings.name(resolveBaseName(context) + " " + context.getString(R.string.airplay_name_suffix));
     }
 
     /** Base name shared with the DLNA friendly name. */
     static String resolveBaseName(Context context) {
         String custom = context.getSharedPreferences("receiver", MODE_PRIVATE).getString("name", "");
-        if (!custom.trim().isEmpty()) return custom.trim();
+        if (!custom.trim().isEmpty()) return ReceiverSettings.name(custom);
         String deviceName = Settings.Global.getString(
                 context.getContentResolver(), Settings.Global.DEVICE_NAME);
         if (TextUtils.isEmpty(deviceName)) {
@@ -256,7 +233,7 @@ public class AirPlayService extends Service {
      * installs. iOS pairs the {@code _airplay} and {@code _raop} records of one receiver by this
      * id, so the value that used to be hardcoded made two devices look like a single one.
      */
-    private static String resolveDeviceId(Context context) {
+    static String resolveDeviceId(Context context) {
         String androidId = Settings.Secure.getString(
                 context.getContentResolver(), Settings.Secure.ANDROID_ID);
         String seed = TextUtils.isEmpty(androidId) ? Build.FINGERPRINT : androidId;
@@ -274,48 +251,6 @@ public class AirPlayService extends Service {
             hex.append(String.format("%02X", b));
         }
         return hex.toString();
-    }
-
-    /** Runs on {@link #LIFECYCLE}. */
-    private void reannounceOrRestart(String serverName, String deviceId) {
-        if (destroyed || userStopped) return;
-        AirPlayServer current = sServer;
-        if (current == null) {
-            startServer(serverName, deviceId);
-            return;
-        }
-        boolean afterStandby = current.sleptSinceAdvertisingStarted();
-        try {
-            InetAddress currentLan = AirPlayBonjour.primaryAddress();
-            if (!Objects.equals(currentLan, current.getBoundAddress())) {
-                Log.i(TAG, "LAN address changed (" + current.getBoundAddress()
-                        + " -> " + currentLan + "), restarting receiver");
-                stopServer();
-                startServer(serverName, deviceId);
-            } else if (afterStandby) {
-                Log.i(TAG, "The set was in standby since mDNS came up, bringing it up afresh");
-                try {
-                    current.restartAdvertising();
-                } catch (Exception e) {
-                    Log.w(TAG, "Could not bring mDNS up afresh, restarting the receiver", e);
-                    stopServer();
-                    startServer(serverName, deviceId);
-                }
-            } else {
-                current.reannounce();
-            }
-            DlnaRenderer renderer = sDlnaRenderer;
-            if (renderer != null) renderer.reannounce();
-        } catch (Exception e) {
-            if (afterStandby) {
-                // No LAN address to bind a fresh advertiser to yet, most likely Wi-Fi still
-                // coming back. Standby stays pending, so the network callback settles it.
-                Log.w(TAG, "No LAN address after standby, waiting for the network", e);
-            } else {
-                Log.w(TAG, "Failed to check LAN address on refresh, re-announcing anyway", e);
-                current.reannounce();
-            }
-        }
     }
 
     private void registerNetworkCallback() {
@@ -378,79 +313,11 @@ public class AirPlayService extends Service {
         requestRefresh();
     }
 
-    /**
-     * Brings the receiver back in step with the set, off the main thread: starts it if it is down,
-     * otherwise has it re-checked against the network and the standby clocks.
-     */
     private void requestRefresh() {
-        if (destroyed || userStopped) return;
-        String serverName = resolveServiceName(this);
-        String deviceId = resolveDeviceId(this);
-        LIFECYCLE.submit(() -> {
-            if (destroyed || userStopped) return;
-            if (AirPlayBonjour.localAddress() == null) {
-                stopServer();
-                reportState("No local network");
-                return;
-            }
-            if (sServer == null) {
-                startServer(serverName, deviceId);
-            } else {
-                reannounceOrRestart(serverName, deviceId);
-            }
-        });
+        if (!destroyed) manager.refresh();
     }
 
-    /** Runs on {@link #LIFECYCLE}. */
-    private void startServer(String serverName, String deviceId) {
-        if (destroyed) return;
-        if (sServer != null) {
-            Log.i(TAG, "Server already running, ignoring duplicate start");
-            return;
-        }
-        try {
-            // Build the Ed25519 identity keypair off to one side while mDNS comes up and the
-            // sender is still finding us, so the ~0.5s it costs the first time is not spent
-            // mid-handshake. The generator is shared and guarded, so a connection arriving before
-            // this finishes simply waits on the same one-time build rather than starting a second.
-            AirPlay.initializeIdentity(getFilesDir(), serverName);
-
-            AirPlayServer server = new AirPlayServer(serverName, deviceId, 7000, 5000, new VideoCallback());
-            server.start();
-            if (destroyed) { server.stop(); return; }
-            sServer = server;
-            Log.i(TAG, "AirPlay server started as '" + serverName + "' (id " + deviceId + ")");
-
-            startDlna(serverName, deviceId);
-
-            updateNotification(serverName + " · ready");
-            reportState("Ready");
-        } catch (Exception | LinkageError e) {
-            Log.e(TAG, "Failed to start AirPlay server", e);
-            updateNotification(serverName + " · waiting for network");
-            reportState("Unable to start receiver; check network and retry");
-        }
-    }
-
-    /**
-     * The DLNA renderer fails soft: a broken UPnP stack must not take the AirPlay receiver
-     * down with it, so any startup error is logged and playback stays AirPlay-only.
-     */
-    private void startDlna(String serverName, String deviceId) {
-        try {
-            DlnaRenderer renderer = new DlnaRenderer(
-                    resolveBaseName(this) + " " + getString(R.string.dlna_name_suffix),
-                    resolveDlnaUuid(deviceId));
-            renderer.start();
-            sDlnaRenderer = renderer;
-            Log.i(TAG, "DLNA renderer started as '" + serverName + "'");
-        } catch (Exception | LinkageError e) {
-            Log.e(TAG, "DLNA renderer failed to start, continuing without it", e);
-        }
-    }
-
-    /** Stretches the 12-hex device id into the 8-4-4-4-12 shape UPnP device UUIDs must have. */
-    private static String resolveDlnaUuid(String deviceId) {
+    static String resolveDlnaUuid(String deviceId) {
         StringBuilder hex = new StringBuilder();
         while (hex.length() < 32) {
             hex.append(deviceId);
@@ -459,20 +326,6 @@ public class AirPlayService extends Service {
         return String.format("%s-%s-%s-%s-%s",
                 full.substring(0, 8), full.substring(8, 12), full.substring(12, 16),
                 full.substring(16, 20), full.substring(20, 32));
-    }
-
-    /** Runs on {@link #LIFECYCLE}. */
-    private static void stopServer() {
-        if (sDlnaRenderer != null) {
-            sDlnaRenderer.stop();
-            sDlnaRenderer = null;
-            DlnaController.get().onStopPlayback();
-            Log.i(TAG, "DLNA renderer stopped");
-        }
-        if (sServer == null) return;
-        sServer.stop();
-        sServer = null;
-        Log.i(TAG, "AirPlay server stopped");
     }
 
     private void acquireLocks() {
@@ -521,18 +374,24 @@ public class AirPlayService extends Service {
     public void onDestroy() {
         super.onDestroy();
         destroyed = true;
-        DlnaController.get().setPlaybackListener(null);
+        running = false;
+        readiness = null;
+        if (BuildConfig.DLNA) DlnaController.get().setHost(null);
+        main.removeCallbacksAndMessages(null);
+        updateFocus();
+        getSystemService(NotificationManager.class).cancel(2000);
         unregisterNetworkCallback();
         unregisterWakeReceiver();
-        LIFECYCLE.submit(AirPlayService::stopServer);
+        manager.close();
         releaseLocks();
         Log.i(TAG, "AirPlay service destroyed");
     }
 
     @Override
     protected void dump(java.io.FileDescriptor fd, java.io.PrintWriter writer, String[] args) {
+        writer.println("receiver_state=" + readiness);
         VideoHolder.dump(writer);
-        VideoHolder.dumpAudio(writer);
+        AudioOutput.dump(writer);
         com.airplay.android.server.AudioReceiver.dump(writer);
     }
 
@@ -573,14 +432,9 @@ public class AirPlayService extends Service {
         @Override public void onVideoStopped() { mediaState(true, false); }
         @Override public void onAudioStopped() { mediaState(false, false); }
         @Override public boolean approveSender(String identity, String address) {
-            android.content.SharedPreferences preferences = getSharedPreferences("receiver", MODE_PRIVATE);
-            if (!preferences.getBoolean("approval", false)) return true;
-            if (identity == null) return false;
-            if (preferences.getStringSet("trusted", java.util.Collections.emptySet()).contains(identity)) return true;
-            sendBroadcast(new Intent(ACTION_STATE).setPackage(getPackageName())
-                    .putExtra("identity", identity).putExtra("address", address));
-            return false;
+            return approve(identity, address);
         }
+
         @Override
         public void onVideo(byte[] video, long ptsUs) {
             VideoHolder.onVideoData(video, ptsUs);
@@ -593,19 +447,19 @@ public class AirPlayService extends Service {
             // A mirror session produces frames whether or not the UI is up; if the sender
             // started while the app was buried, pull the main screen forward (overlay
             // permission) or offer a notification to open it
-            launchUi(null, MainActivity.class, "AirPlay mirroring started");
+            launchUi(MainActivity.class, getString(R.string.status_connected));
             VideoHolder.onVideoFormat(width, height);
         }
 
         @Override
         public void onAudio(byte[] audio, long rtpTime) {
-            VideoHolder.onAudioData(audio, rtpTime);
+            AudioOutput.write(audio, rtpTime);
         }
 
         @Override
         public void onAudioFormat(int sampleRate, int channels) {
             mediaState(false, true);
-            VideoHolder.setAudioFormat(sampleRate, channels);
+            AudioOutput.format(sampleRate, channels);
         }
 
         @Override

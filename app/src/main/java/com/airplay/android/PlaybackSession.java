@@ -7,6 +7,10 @@ public final class PlaybackSession {
 
     public static PlaybackSession get() { return INSTANCE; }
 
+    public synchronized boolean availableTo(Object candidate) {
+        return owner == null || owner == candidate;
+    }
+
     public synchronized boolean acquire(Object candidate) {
         if (candidate == null) throw new IllegalArgumentException("Missing session owner");
         if (owner != null && owner != candidate) return false;

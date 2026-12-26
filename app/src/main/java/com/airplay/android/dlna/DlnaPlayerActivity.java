@@ -4,13 +4,11 @@ import android.app.Activity;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.util.Log;
 import android.view.KeyEvent;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
-import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -49,9 +47,12 @@ public class DlnaPlayerActivity extends Activity implements DlnaController.Playe
     private LibVLC libVlc;
     private MediaPlayer mediaPlayer;
     private boolean surfaceReady;
-    private boolean pendingPlay;
+    private boolean pendingPlay, releasing, destroyed;
     private String pendingUri;
-    private boolean playing;
+    private boolean playing, wantPause, loaded;
+    private long generation, pendingSeek = -1;
+    private int volume = 100;
+    private final DlnaController controller = DlnaController.get();
     private long durationMs;
     private long lastPositionMs;
 
@@ -68,7 +69,7 @@ public class DlnaPlayerActivity extends Activity implements DlnaController.Playe
                     durationMs = length;
                 }
                 lastPositionMs = time;
-                DlnaController.get().onPlaybackProgress(time, durationMs);
+                controller.progress(DlnaPlayerActivity.this, generation, time, durationMs);
             }
             main.postDelayed(this, PROGRESS_PERIOD_MS);
         }
@@ -79,10 +80,7 @@ public class DlnaPlayerActivity extends Activity implements DlnaController.Playe
         public void surfaceCreated(SurfaceHolder holder) {
             surfaceReady = true;
             attachSurface(holder.getSurface(), holder);
-            if (pendingPlay) {
-                pendingPlay = false;
-                startPlayback(pendingUri);
-            }
+            startWhenReady();
         }
 
         @Override
@@ -104,7 +102,7 @@ public class DlnaPlayerActivity extends Activity implements DlnaController.Playe
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        com.airplay.android.TvWindow.apply(this);
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(0xFF000000);
@@ -147,10 +145,6 @@ public class DlnaPlayerActivity extends Activity implements DlnaController.Playe
             args.add("--quiet");
         }
         libVlc = new LibVLC(getApplicationContext(), args);
-        mediaPlayer = new MediaPlayer(libVlc);
-        mediaPlayer.setVideoScale(MediaPlayer.ScaleType.SURFACE_BEST_FIT);
-        mediaPlayer.setEventListener(this::onVlcEvent);
-
         DlnaController.get().attachPlayer(this);
     }
 
@@ -172,86 +166,60 @@ public class DlnaPlayerActivity extends Activity implements DlnaController.Playe
         super.onDestroy();
         main.removeCallbacks(progressTicker);
         overlay.removeCallbacks(hideOverlay);
-        try {
-            try {
-                if (mediaPlayer != null) {
-                    mediaPlayer.setEventListener(null);
-                    mediaPlayer.stop();
-                    mediaPlayer.release();
-                    mediaPlayer = null;
-                }
-            } finally {
-                if (libVlc != null) {
-                    libVlc.release();
-                    libVlc = null;
-                }
-            }
-        } finally {
-            // Admit the next protocol only once the old native decoder/audio output is gone.
-            DlnaController.get().detachPlayer(this);
+        destroyed = true;
+        pendingPlay = false;
+        releasePlayer();
+    }
+
+    @Override
+    public void onPlay(String uri, String title, long version, boolean paused) {
+        if (destroyed || isFinishing()) return;
+        generation = version;
+        pendingSeek = -1;
+        lastPositionMs = durationMs = 0;
+        wantPause = paused;
+        titleText.setText(title.isEmpty() ? getString(R.string.dlna_playing) : title);
+        revealOverlay();
+        pendingUri = uri;
+        pendingPlay = true;
+        releasePlayer();
+    }
+
+    private void startWhenReady() {
+        if (destroyed || releasing || !pendingPlay || !surfaceReady) return;
+        pendingPlay = false;
+        startPlayback(pendingUri);
+    }
+
+    @Override public void onPauseRequested() {
+        wantPause = true;
+        applyPause();
+    }
+
+    @Override public void onResumeRequested() {
+        boolean resume = wantPause;
+        wantPause = false;
+        if (loaded && resume && !playing) mediaPlayer.play();
+    }
+
+    @Override public void onStopRequested() { finishPlayback(); }
+
+    @Override public void onSeek(long ms) {
+        pendingSeek = ms;
+        applySeek();
+    }
+
+    private void applySeek() {
+        if (loaded && pendingSeek >= 0 && mediaPlayer.isSeekable()) {
+            mediaPlayer.setTime(pendingSeek);
+            lastPositionMs = pendingSeek;
+            pendingSeek = -1;
         }
     }
 
-    // ---- DlnaController.Player ----------------------------------------------------------
-
-    @Override
-    public void onPlay(String uri, String title) {
-        runOnUiThread(() -> {
-            titleText.setText(title == null || title.isEmpty()
-                    ? getString(R.string.dlna_playing) : title);
-            revealOverlay();
-            if (!surfaceReady) {
-                pendingPlay = true;
-                pendingUri = uri;
-                return;
-            }
-            startPlayback(uri);
-        });
-    }
-
-    @Override
-    public void onPauseRequested() {
-        runOnUiThread(this::applyPause);
-    }
-
-    @Override
-    public void onResumeRequested() {
-        runOnUiThread(() -> {
-            if (mediaPlayer == null) return;
-            if (pendingPlay && !surfaceReady) {
-                return;
-            }
-            if (!pendingPlay && mediaPlayer.getMedia() != null) {
-                if (!playing) {
-                    mediaPlayer.play();
-                }
-            }
-        });
-    }
-
-    @Override
-    public void onStopRequested() {
-        runOnUiThread(this::finishPlayback);
-    }
-
-    @Override
-    public void onSeek(long positionMs) {
-        runOnUiThread(() -> {
-            if (mediaPlayer != null && mediaPlayer.getMedia() != null) {
-                mediaPlayer.setTime(positionMs);
-                lastPositionMs = positionMs;
-                revealOverlay();
-            }
-        });
-    }
-
-    @Override
-    public void onVolume(int percent) {
-        runOnUiThread(() -> {
-            if (mediaPlayer != null) {
-                mediaPlayer.setVolume(percent);
-            }
-        });
+    @Override public void onVolume(int percent) {
+        volume = percent;
+        if (loaded) mediaPlayer.setVolume(volume);
     }
 
     // ---- Remote keys --------------------------------------------------------------------
@@ -264,18 +232,14 @@ public class DlnaPlayerActivity extends Activity implements DlnaController.Playe
         switch (keyCode) {
             case KeyEvent.KEYCODE_DPAD_CENTER:
             case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
-                if (playing) {
-                    applyPause();
-                } else if (mediaPlayer != null && mediaPlayer.getMedia() != null) {
-                    mediaPlayer.play();
-                }
+                if (wantPause) controller.onPlay(); else controller.onPause();
                 revealOverlay();
                 return true;
             case KeyEvent.KEYCODE_MEDIA_PLAY:
-                if (mediaPlayer != null && !playing) mediaPlayer.play();
+                controller.onPlay();
                 return true;
             case KeyEvent.KEYCODE_MEDIA_PAUSE:
-                applyPause();
+                controller.onPause();
                 return true;
             case KeyEvent.KEYCODE_DPAD_LEFT:
             case KeyEvent.KEYCODE_MEDIA_REWIND:
@@ -297,34 +261,70 @@ public class DlnaPlayerActivity extends Activity implements DlnaController.Playe
     }
 
     private void seekBy(long deltaMs) {
-        if (mediaPlayer == null || mediaPlayer.getMedia() == null) return;
+        if (!loaded) return;
         long target = lastPositionMs + deltaMs;
         long limit = durationMs > 0 ? durationMs - 500 : target;
-        mediaPlayer.setTime(Math.max(0, Math.min(target, limit)));
+        controller.onSeek(Math.max(0, Math.min(target, limit)));
         lastPositionMs = Math.max(0, Math.min(target, limit));
         revealOverlay();
     }
 
     private void stepVolume(int delta) {
         if (mediaPlayer == null) return;
-        int volume = Math.max(0, Math.min(100, mediaPlayer.getVolume() + delta));
-        mediaPlayer.setVolume(volume);
+        int volume = Math.max(0, Math.min(100, controller.volume() + delta));
+        controller.onVolume(volume);
         titleText.setText(getString(R.string.dlna_volume, volume));
         revealOverlay();
     }
 
     private void applyPause() {
-        if (mediaPlayer != null && mediaPlayer.getMedia() != null && playing) {
+        if (loaded && playing) {
+            playing = false;
             mediaPlayer.pause();
             revealOverlay();
         }
     }
 
     private void finishPlayback() {
-        if (mediaPlayer != null) {
-            mediaPlayer.stop();
-        }
+        pendingPlay = false;
+        releasePlayer();
         finish();
+    }
+
+    // Stop can wait on network I/O. Detach views on main, then serialize native
+    // teardown ahead of any replacement player, including rapid URI changes.
+    private void releasePlayer() {
+        if (releasing) return;
+        MediaPlayer old = mediaPlayer;
+        mediaPlayer = null;
+        loaded = playing = false;
+        if (old == null) {
+            released();
+            return;
+        }
+        releasing = true;
+        old.setEventListener(null);
+        old.getVLCVout().detachViews();
+        new Thread(() -> {
+            try {
+                try { old.stop(); }
+                finally { old.release(); }
+            } catch (RuntimeException failure) {
+                android.util.Log.w(TAG, "VLC shutdown failed", failure);
+            } finally { main.post(this::released); }
+        }, "VlcStop").start();
+    }
+
+    private void released() {
+        releasing = false;
+        if (destroyed) {
+            try {
+                if (libVlc != null) libVlc.release();
+            } finally {
+                libVlc = null;
+                controller.detachPlayer(this);
+            }
+        } else startWhenReady();
     }
 
     // ---- libVLC plumbing ----------------------------------------------------------------
@@ -339,65 +339,56 @@ public class DlnaPlayerActivity extends Activity implements DlnaController.Playe
     }
 
     private void startPlayback(String uri) {
-        if (mediaPlayer == null || uri == null) return;
-        // Uri.parse routes through media_new_location, which libVLC needs for network MRLs;
-        // the String constructor treats everything as a local path and breaks http URLs
+        if (!controller.current(this, generation) || isFinishing()) return;
+        MediaPlayer next = new MediaPlayer(libVlc);
+        mediaPlayer = next;
+        next.setVideoScale(MediaPlayer.ScaleType.SURFACE_BEST_FIT);
+        long version = generation;
+        next.setEventListener(event -> {
+            if (mediaPlayer == next && controller.current(this, version)) onVlcEvent(event);
+        });
         Media media = new Media(libVlc, android.net.Uri.parse(uri));
-        mediaPlayer.setMedia(media);
-        media.release();
-        if (!surfaceReady) {
-            pendingPlay = true;
-            pendingUri = uri;
-            return;
-        }
-        pendingPlay = false;
-        // A stop() tears libVLC's internal video output down while the Java-side views stay
-        // registered; every fresh play must re-attach the surface or the picture stays black
-        IVLCVout vout = mediaPlayer.getVLCVout();
-        if (!vout.areViewsAttached()) {
-            SurfaceHolder holder = surfaceView.getHolder();
-            vout.setVideoSurface(holder.getSurface(), holder);
-            vout.attachViews();
-        }
-        mediaPlayer.play();
-        DlnaController.get().onPlaybackStarted(durationMs);
+        try {
+            media.addOption(":network-caching=" + MediaSource.cacheMs(uri));
+            if (wantPause) media.addOption(":start-paused");
+            next.setMedia(media);
+        } finally { media.release(); }
+        SurfaceHolder holder = surfaceView.getHolder();
+        attachSurface(holder.getSurface(), holder);
+        next.getVLCVout().setWindowSize(surfaceView.getWidth(), surfaceView.getHeight());
+        loaded = true;
+        next.setVolume(volume);
+        next.play();
     }
 
     private void onVlcEvent(MediaPlayer.Event event) {
         switch (event.type) {
             case MediaPlayer.Event.Playing:
                 playing = true;
-                DlnaController.get().onPlaybackStarted(durationMs);
-                overlay.setVisibility(View.GONE);
+                mediaPlayer.setVolume(volume);
+                controller.started(this, generation, durationMs);
+                applySeek();
+                if (wantPause) applyPause();
+                else overlay.setVisibility(View.GONE);
+                break;
+            case MediaPlayer.Event.SeekableChanged:
+                applySeek();
                 break;
             case MediaPlayer.Event.Paused:
                 playing = false;
-                DlnaController.get().onPlaybackPaused();
-                break;
-            case MediaPlayer.Event.Stopped:
-                playing = false;
-                DlnaController.get().onPlaybackStopped();
-                // Release the dead video output so the next play() re-attaches it
-                if (mediaPlayer != null) {
-                    mediaPlayer.getVLCVout().detachViews();
-                }
+                if (!wantPause) mediaPlayer.play();
                 break;
             case MediaPlayer.Event.EndReached:
-                playing = false;
-                DlnaController.get().onPlaybackEnded();
-                runOnUiThread(this::finish);
+            case MediaPlayer.Event.Stopped:
+                controller.ended(this, generation, false);
                 break;
             case MediaPlayer.Event.EncounteredError:
-                Log.e(TAG, "libVLC failed to play the stream");
-                runOnUiThread(() -> {
-                    titleText.setText(getString(R.string.dlna_error));
-                    hintText.setVisibility(View.VISIBLE);
-                    overlay.setVisibility(View.VISIBLE);
-                });
+                android.widget.Toast.makeText(this, R.string.dlna_error, android.widget.Toast.LENGTH_LONG).show();
+                controller.ended(this, generation, true);
                 break;
             case MediaPlayer.Event.LengthChanged:
                 durationMs = event.getLengthChanged();
-                DlnaController.get().onPlaybackProgress(lastPositionMs, durationMs);
+                controller.progress(this, generation, lastPositionMs, durationMs);
                 break;
             default:
                 break;

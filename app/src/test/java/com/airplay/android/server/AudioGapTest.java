@@ -8,7 +8,7 @@ import static org.junit.Assert.*;
 
 public class AudioGapTest {
     private AudioReceiver receiver(int channels) {
-        return new AudioReceiver(new AirPlay(), null, 44100, channels, true);
+        return new AudioReceiver(new AirPlay(), null, 44100, channels, null, null);
     }
     private BlockingQueue<?> queue(AudioReceiver receiver) throws Exception {
         Field field = AudioReceiver.class.getDeclaredField("pcmQueue");

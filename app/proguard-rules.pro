@@ -44,7 +44,9 @@
 -keep @interface io.netty.channel.ChannelHandlerMask$Skip
 # libVLC's JNI locates Java callback classes, constructors and fields by name.
 # Its AAR does not supply consumer keep rules; these names must survive release shrinking.
--keep class org.videolan.libvlc.** { *; }
+-keep class org.videolan.libvlc.* { *; }
+-keep class org.videolan.libvlc.interfaces.** { *; }
+-keepclasseswithmembers class org.videolan.libvlc.** { native <methods>; }
 -keep,allowshrinking,allowobfuscation class com.airplay.android.server.RtspControlServer$RtspHandler { *; }
 
 # Netty 4.2 has optional desktop-JVM integrations, guarded by its Android checks.

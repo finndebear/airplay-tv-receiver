@@ -1,7 +1,7 @@
 package com.airplay.android.server;
 
 import android.os.Process;
-import android.os.SystemClock;
+import java.net.InetAddress;
 import android.util.Log;
 
 import com.airplay.android.VideoCallbackInterface;
@@ -19,8 +19,6 @@ import java.nio.ByteOrder;
 
 public class MirroringReceiver implements Runnable {
     private static final String TAG = "MirroringReceiver";
-    /** Shared tag for the connection-timing trace; grep with `adb logcat -s AirPlayPerf`. */
-    private static final String PERF = "AirPlayPerf";
     private static final int HEADER_SIZE = 128;
     private static final int MAX_PAYLOAD_SIZE = 2 * 1024 * 1024;
     /**
@@ -37,14 +35,25 @@ public class MirroringReceiver implements Runnable {
     /** Set by {@link #stop()} so the loop can tell a shutdown apart from a real failure. */
     private volatile boolean stopping;
     private volatile Thread receiverThread;
-    /** When {@link #open()} bound the socket, the zero point for the first-frame timings. */
-    private long openedAtMs;
+    private final InetAddress local, peer;
+    private Runnable ended;
+    private volatile long lastActivity;
 
     public MirroringReceiver(int port, AirPlay airPlay, VideoCallbackInterface callback) {
+        this(port, airPlay, callback, null, null);
+    }
+
+    MirroringReceiver(int port, AirPlay airPlay, VideoCallbackInterface callback, InetAddress local, InetAddress peer) {
         this.port = port;
         this.airPlay = airPlay;
         this.callback = callback;
+        this.local = local;
+        this.peer = peer;
     }
+
+    int dataPort() { return serverSocket.getLocalPort(); }
+    void onEnded(Runnable listener) { ended = listener; }
+    long lastActivityNs() { return lastActivity; }
 
     /**
      * Binds the listening socket on the caller's thread, before {@link #run()} starts. The sender
@@ -54,16 +63,25 @@ public class MirroringReceiver implements Runnable {
      * instead of being lost on the receiver thread.
      */
     public void open() throws IOException {
-        openedAtMs = SystemClock.elapsedRealtime();
-        ServerSocket socket = new ServerSocket();
-        socket.setReuseAddress(true);
-        // Has to be set before bind so that accepted sockets inherit the scaled window
-        socket.setReceiveBufferSize(SOCKET_RECEIVE_BUFFER);
-        socket.bind(new InetSocketAddress(port));
-        serverSocket = socket;
-        Log.i(TAG, "Mirroring receiver listening on port " + port);
-        Log.i(PERF, "Mirroring socket bound on port " + port + " in "
-                + (SystemClock.elapsedRealtime() - openedAtMs) + "ms");
+        serverSocket = new ServerSocket();
+        try {
+            serverSocket.setReuseAddress(true);
+            serverSocket.setReceiveBufferSize(SOCKET_RECEIVE_BUFFER);
+            try {
+                serverSocket.bind(new InetSocketAddress(local, port));
+            } catch (java.net.BindException occupied) {
+                // Some TVs have another receiver on 7000. RTSP negotiates the actual data port.
+                if (port == 0) throw occupied;
+                serverSocket.close();
+                serverSocket = new ServerSocket();
+                serverSocket.setReceiveBufferSize(SOCKET_RECEIVE_BUFFER);
+                serverSocket.bind(new InetSocketAddress(local, 0));
+            }
+            serverSocket.setSoTimeout(15000);
+        } catch (IOException failure) {
+            closeQuietly();
+            throw failure;
+        }
     }
 
     @Override
@@ -73,22 +91,21 @@ public class MirroringReceiver implements Runnable {
         // sender's window fills up and the picture stutters, so it runs above the default
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY);
         try {
-            long acceptStart = SystemClock.elapsedRealtime();
-            Socket accepted = serverSocket.accept();
-            accepted.setTcpNoDelay(true);
-            client = accepted;
+            while (!stopping) {
+                Socket accepted = serverSocket.accept();
+                if (peer == null || peer.equals(accepted.getInetAddress())) {
+                    client = accepted;
+                    break;
+                }
+                accepted.close();
+            }
             if (stopping) return;
-            Log.i(TAG, "Mirroring client connected");
-            Log.i(PERF, "Mirroring client connected after "
-                    + (SystemClock.elapsedRealtime() - acceptStart) + "ms wait on accept()");
+            client.setTcpNoDelay(true);
             DataInputStream in = new DataInputStream(
-                    new BufferedInputStream(accepted.getInputStream(), 64 * 1024));
+                    new BufferedInputStream(client.getInputStream(), 64 * 1024));
 
             byte[] headerBuf = new byte[HEADER_SIZE];
             ByteBuffer header = ByteBuffer.wrap(headerBuf).order(ByteOrder.LITTLE_ENDIAN);
-            boolean firstSpsPps = true;
-            boolean firstVideo = true;
-
             while (!stopping) {
                 // Read header (128 bytes, little-endian)
                 in.readFully(headerBuf, 0, HEADER_SIZE);
@@ -112,34 +129,13 @@ public class MirroringReceiver implements Runnable {
                     // the same clock the RAOP sync packets stamp the audio with, so it is passed
                     // on untouched: the two only line up while they share an origin.
                     long senderUs = ntpToMicros(header.getLong(8));
-                    try {
-                        airPlay.decryptVideo(payload);
-                        processVideo(payload, senderUs);
-                        if (firstVideo) {
-                            firstVideo = false;
-                            Log.i(PERF, "First video frame decoded "
-                                    + (SystemClock.elapsedRealtime() - openedAtMs)
-                                    + "ms after the socket opened");
-                        }
-                    } catch (Exception e) {
-                        Log.e(TAG, "Error video, size: " + payload.length, e);
-                    }
+                    airPlay.decryptVideo(payload);
+                    processVideo(payload, senderUs);
                 } else if (payloadType == 1) {
-                    // SPS/PPS packet: its 128 byte header also carries the source screen size
                     processVideoSize(header);
                     processSPSPPS(payload);
-                    if (firstSpsPps) {
-                        firstSpsPps = false;
-                        Log.i(PERF, "First SPS/PPS received "
-                                + (SystemClock.elapsedRealtime() - openedAtMs)
-                                + "ms after the socket opened");
-                    }
-                } else {
-                    // Ignore other payload types (including type=5 which is plist metadata, not audio)
-                    if (payloadType != 5) {
-                        Log.i(TAG, "Unknown payload type: " + payloadType + ", size: " + payloadSize);
-                    }
                 }
+                lastActivity = System.nanoTime();
             }
         } catch (EOFException e) {
             Log.i(TAG, "Mirroring client disconnected");
@@ -152,6 +148,7 @@ public class MirroringReceiver implements Runnable {
             // cannot bind the mirroring port again
             closeQuietly();
             receiverThread = null;
+            if (!stopping && ended != null) ended.run();
             Log.i(TAG, "Mirroring receiver stopped");
         }
     }
@@ -216,8 +213,7 @@ public class MirroringReceiver implements Runnable {
 
     private void processVideo(byte[] payload, long senderUs) {
         if (!convertToAnnexB(payload)) {
-            Log.w(TAG, "Malformed H.264 access unit");
-            return;
+            throw new IllegalArgumentException("Malformed H.264 access unit");
         }
         callback.onVideo(payload, senderUs);
     }
@@ -266,14 +262,5 @@ public class MirroringReceiver implements Runnable {
 
         Log.i(TAG, "SPS/PPS: sps=" + sps.length + " pps=" + pps.length);
         callback.onSpsPps(spsPps);
-    }
-
-
-    private static String bytesToHex(byte[] data, int len) {
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < len; i++) {
-            sb.append(String.format("%02x", data[i] & 0xFF));
-        }
-        return sb.toString();
     }
 }

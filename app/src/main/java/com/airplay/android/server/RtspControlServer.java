@@ -1,6 +1,8 @@
 package com.airplay.android.server;
 
-import android.os.SystemClock;
+import java.net.InetAddress;
+import java.util.concurrent.TimeUnit;
+import io.netty.util.concurrent.DefaultEventExecutorGroup;
 import android.util.Log;
 
 import com.airplay.android.VideoCallbackInterface;
@@ -8,23 +10,15 @@ import com.airplay.android.VideoHolder;
 import com.github.serezhka.jap2lib.AirPlay;
 import com.github.serezhka.jap2lib.rtsp.AudioStreamInfo;
 import com.github.serezhka.jap2lib.rtsp.MediaStreamInfo;
-import com.github.serezhka.jap2lib.rtsp.VideoStreamInfo;
 
-import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
-import java.util.HashMap;
 import java.util.Locale;
-import java.util.Map;
 
 import io.netty.bootstrap.ServerBootstrap;
-import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufInputStream;
 import io.netty.buffer.ByteBufOutputStream;
-import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
-import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoopGroup;
@@ -44,9 +38,6 @@ import io.netty.handler.codec.rtsp.RtspVersions;
 
 public class RtspControlServer {
     private static final String TAG = "RtspControlServer";
-    /** Shared tag for the connection-timing trace; grep with `adb logcat -s AirPlayPerf`. */
-    private static final String PERF = "AirPlayPerf";
-
     /** Volume the sender sends for the mute at the very bottom of its slider. */
     private static final float MUTE_DB = -144f;
     /** Quietest step the slider reaches before it mutes. */
@@ -59,10 +50,11 @@ public class RtspControlServer {
     private volatile RtspHandler owner;
     private EventLoopGroup bossGroup;
     private EventLoopGroup workerGroup;
+    private DefaultEventExecutorGroup sessions;
 
     /**
-     * The receivers serving the session in progress. Only one is ever kept: the mirroring port is
-     * fixed, so a second sender could not be served alongside the first in any case.
+     * Audio and video belong to the same control connection. PlaybackSession arbitrates
+     * ownership of the one TV screen across AirPlay and DLNA.
      *
      * <p>They have to be held onto rather than left to their threads, because each one owns a
      * socket and the audio one an AAC decoder as well. MediaCodec instances are a device wide
@@ -85,30 +77,26 @@ public class RtspControlServer {
         this.callback = callback;
     }
 
-    public void start() throws Exception {
+    public void start(InetAddress address) throws Exception {
         io.netty.util.internal.logging.InternalLoggerFactory.setDefaultFactory(
                 io.netty.util.internal.logging.JdkLoggerFactory.INSTANCE);
         java.util.logging.Logger.getLogger("").setLevel(java.util.logging.Level.WARNING);
         bossGroup = new NioEventLoopGroup(1);
         workerGroup = new NioEventLoopGroup(1);
+        sessions = new DefaultEventExecutorGroup(1);
+        ConnectionLimit connections = new ConnectionLimit(16);
 
         ServerBootstrap bootstrap = new ServerBootstrap();
         bootstrap.group(bossGroup, workerGroup)
                 .channel(NioServerSocketChannel.class)
-                .localAddress(new InetSocketAddress(airTunesPort))
+                .localAddress(new InetSocketAddress(address, airTunesPort))
                 .childHandler(new ChannelInitializer<SocketChannel>() {
                     @Override
                     protected void initChannel(SocketChannel ch) {
-                        long t0 = SystemClock.elapsedRealtime();
-                        AirPlay airPlay = new AirPlay();
-                        Log.i(PERF, "new AirPlay() (Ed25519 key gen) took "
-                                + (SystemClock.elapsedRealtime() - t0) + "ms");
-                        ch.pipeline().addLast(
-                                new RtspDecoder(),
-                                new RtspEncoder(),
-                                new HttpObjectAggregator(64 * 1024),
-                                new RtspHandler(airPlay)
-                        );
+                        if (!connections.admit(ch)) return;
+                        ch.pipeline().addLast(new RtspDecoder(), new RtspEncoder(),
+                                new HttpObjectAggregator(64 * 1024));
+                        ch.pipeline().addLast(sessions, new RtspHandler(new AirPlay()));
                     }
                 })
                 .childOption(ChannelOption.TCP_NODELAY, true)
@@ -122,6 +110,7 @@ public class RtspControlServer {
     public void stop() {
         if (listener != null) listener.close().syncUninterruptibly();
         if (workerGroup != null) workerGroup.shutdownGracefully(0, 5, java.util.concurrent.TimeUnit.SECONDS).syncUninterruptibly();
+        if (sessions != null) sessions.shutdownGracefully(0, 5, TimeUnit.SECONDS).syncUninterruptibly();
         if (bossGroup != null) bossGroup.shutdownGracefully(0, 5, java.util.concurrent.TimeUnit.SECONDS).syncUninterruptibly();
         synchronized (sessionLock) {
             com.airplay.android.PlaybackSession.get().release(owner);
@@ -160,13 +149,16 @@ public class RtspControlServer {
             control = audioControlServer;
             audioControlServer = null;
         }
-        if (audio == null && control == null) return;
+        if (audio == null && control == null) {
+            if (owner == null) { volumeDb = 0f; com.airplay.android.AudioOutput.end(); }
+            return;
+        }
         Log.i(TAG, "Ending the audio session");
         if (audio != null) audio.stop();
         if (control != null) control.stop();
         // In step with the gain the holder drops, so a fresh session starts at full scale
         volumeDb = 0f;
-        VideoHolder.releaseAudio();
+        com.airplay.android.AudioOutput.end();
         callback.onAudioStopped();
     }
 
@@ -184,23 +176,41 @@ public class RtspControlServer {
     private class RtspHandler extends io.netty.channel.SimpleChannelInboundHandler<FullHttpRequest> {
 
         private final AirPlay airPlay;
-        /** When this control connection opened, the zero point for every timing below. */
-        private long connectStartMs;
+        private long activityNs;
 
         RtspHandler(AirPlay airPlay) {
             this.airPlay = airPlay;
         }
 
-        /**
-         * A fresh control connection means a fresh session, so anything the last one left behind
-         * goes now. Senders do not always send TEARDOWN, and one that simply vanished would
-         * otherwise keep its receivers running for the lifetime of the app.
-         */
-        @Override
-        public void channelActive(ChannelHandlerContext ctx) throws Exception {
-            connectStartMs = SystemClock.elapsedRealtime();
-            Log.i(PERF, "Control connection opened from " + ctx.channel().remoteAddress());
+        @Override public void channelActive(ChannelHandlerContext ctx) throws Exception {
+            activityNs = System.nanoTime();
+            ctx.executor().schedule(() -> checkIdle(ctx), 15, TimeUnit.SECONDS);
             super.channelActive(ctx);
+        }
+
+        private void checkIdle(ChannelHandlerContext ctx) {
+            if (!ctx.channel().isActive()) return;
+            long active = activityNs;
+            int timeout = 20;
+            if (owner == this && (audioReceiver != null || mirroringReceiver != null)) {
+                if (audioReceiver != null) active = Math.max(active, audioReceiver.lastActivityNs());
+                if (mirroringReceiver != null) active = Math.max(active, mirroringReceiver.lastActivityNs());
+                timeout = 300;
+            }
+            if (System.nanoTime() - active >= TimeUnit.SECONDS.toNanos(timeout)) ctx.close();
+            else ctx.executor().schedule(() -> checkIdle(ctx), 10, TimeUnit.SECONDS);
+        }
+
+        /** Scheduled on the same executor as SETUP and TEARDOWN. Old readers cannot end replacements. */
+        private void mediaEnded(ChannelHandlerContext ctx, Object source) {
+            if (ctx.executor().isShuttingDown()) return;
+            ctx.executor().execute(() -> {
+                if (owner != this) return;
+                if (source == mirroringReceiver) endVideo();
+                else if (source == audioReceiver) endAudio();
+                else return;
+                releaseIfIdle();
+            });
         }
 
         @Override
@@ -220,28 +230,18 @@ public class RtspControlServer {
         @Override
         protected void channelRead0(ChannelHandlerContext ctx, FullHttpRequest request) {
             String method = request.method().toString();
-            String uri = request.uri();
-            Log.i(TAG, "Request: " + method + " " + uri);
-            long reqStartMs = SystemClock.elapsedRealtime();
-            Log.i(PERF, "+" + (reqStartMs - connectStartMs) + "ms since connect -> "
-                    + method + " " + uri);
-
+            activityNs = System.nanoTime();
             DefaultFullHttpResponse response = createResponse(request);
             try {
                 handleRequest(ctx, request, response);
             } catch (Exception e) {
-                Log.e(TAG, "Error handling " + method + " " + uri, e);
+                Log.e(TAG, "Error handling RTSP request", e);
                 response.content().clear();
                 response.setStatus(RtspResponseStatuses.INTERNAL_SERVER_ERROR);
             }
             // A malformed/unsupported SETUP must not reserve the single receiver forever.
             if ("SETUP".equals(method) && response.status().code() != 200) {
-                synchronized (sessionLock) {
-                    if (owner == this && mirroringReceiver == null && audioReceiver == null) {
-                        owner = null;
-                        com.airplay.android.PlaybackSession.get().release(this);
-                    }
-                }
+                releaseIfIdle();
             }
             HttpUtil.setContentLength(response, response.content().readableBytes());
             ctx.writeAndFlush(response);
@@ -317,6 +317,10 @@ public class RtspControlServer {
             return response.setStatus(RtspResponseStatuses.NOT_IMPLEMENTED);
         }
 
+        private InetAddress address(java.net.SocketAddress address) {
+            return address instanceof InetSocketAddress ? ((InetSocketAddress) address).getAddress() : null;
+        }
+
         private FullHttpResponse handleSetup(ChannelHandlerContext ctx, FullHttpRequest request, DefaultFullHttpResponse response) throws Exception {
             if (!callback.approveSender(airPlay.senderIdentity(), String.valueOf(ctx.channel().remoteAddress()))) {
                 return response.setStatus(RtspResponseStatuses.FORBIDDEN);
@@ -332,7 +336,8 @@ public class RtspControlServer {
             }
 
 
-            // Try to get media stream info from body
+            InetAddress local = address(ctx.channel().localAddress());
+            InetAddress peer = address(ctx.channel().remoteAddress());
             request.content().markReaderIndex();
             MediaStreamInfo mediaStreamInfo = null;
             try {
@@ -352,24 +357,22 @@ public class RtspControlServer {
 
             switch (mediaStreamInfo.getStreamType()) {
                 case VIDEO: {
-                    VideoStreamInfo videoInfo = (VideoStreamInfo) mediaStreamInfo;
-                    Log.i(TAG, "Setting up VIDEO stream, connectionID: " + videoInfo.getStreamConnectionID());
                     endVideo();
 
-                    // Start mirroring receiver. The socket is bound now, on this thread, so the
-                    // port is already accepting by the time the reply goes back and the sender's
-                    // connection is not refused; the thread it runs on then only accepts and drains.
-                    MirroringReceiver receiver = new MirroringReceiver(airPlayPort, airPlay, callback);
-                    receiver.open();
-                    synchronized (sessionLock) {
+                    MirroringReceiver receiver = new MirroringReceiver(airPlayPort, airPlay, callback, local, peer);
+                    receiver.onEnded(() -> mediaEnded(ctx, receiver));
+                    try {
+                        receiver.open();
+                        airPlay.rtspSetupVideo(new ByteBufOutputStream(response.content()),
+                                receiver.dataPort(), airTunesPort, 7011);
                         mirroringReceiver = receiver;
+                        new Thread(receiver, "AirPlayVideo").start();
+                        return response;
+                    } catch (Exception | Error failure) {
+                        mirroringReceiver = null;
+                        receiver.stop();
+                        throw failure;
                     }
-                    Thread mirroringThread = new Thread(receiver);
-                    mirroringThread.start();
-
-                    airPlay.rtspSetupVideo(new ByteBufOutputStream(response.content()),
-                            airPlayPort, airTunesPort, 7011);
-                    return response;
                 }
                 case AUDIO: {
                     AudioStreamInfo audioInfo = (AudioStreamInfo) mediaStreamInfo;
@@ -377,42 +380,42 @@ public class RtspControlServer {
                             ", compression: " + audioInfo.getCompressionType());
 
                     if (audioInfo.getAudioFormat() == null
+                            || !audioInfo.getAudioFormat().isAacEld()
                             || audioInfo.getCompressionType() != AudioStreamInfo.CompressionType.AAC_ELD
                             || (audioInfo.getSamplesPerFrame() != 0 && audioInfo.getSamplesPerFrame() != 480)) {
 
                         return response.setStatus(RtspResponseStatuses.UNSUPPORTED_TRANSPORT);
                     }
+                    float previousDb = volumeDb;
                     endAudio();
+                    volumeDb = previousDb;
                     int sampleRate = audioInfo.getAudioFormat().sampleRate;
                     int channels = audioInfo.getAudioFormat().channels;
 
-                    boolean isAacEld = audioInfo.getCompressionType() == AudioStreamInfo.CompressionType.AAC_ELD;
-                    Log.i(TAG, "Audio params: sampleRate=" + sampleRate + ", channels=" + channels + ", isAacEld=" + isAacEld);
-                    callback.onAudioFormat(sampleRate, channels);
-
-                    AudioReceiver receiver = new AudioReceiver(airPlay, callback,
-                            sampleRate, channels, isAacEld);
-                    AudioControlServer control = new AudioControlServer();
+                    AudioReceiver receiver = new AudioReceiver(airPlay, callback, sampleRate, channels, local, peer);
+                    AudioControlServer control = new AudioControlServer(local, peer);
+                    receiver.onEnded(() -> mediaEnded(ctx, receiver));
                     try {
                         receiver.open();
                         control.open();
-                    } catch (Exception failure) {
-                        receiver.stop();
-                        control.stop();
-                        callback.onAudioStopped();
-
-                        throw failure;
-                    }
-                    synchronized (sessionLock) {
+                        airPlay.rtspSetupAudio(new ByteBufOutputStream(response.content()),
+                                receiver.getPort(), control.getPort());
+                        callback.onAudioFormat(sampleRate, channels);
+                        com.airplay.android.AudioOutput.volume(gainForDb(volumeDb));
                         audioReceiver = receiver;
                         audioControlServer = control;
+                        new Thread(receiver, "AirPlayAudio").start();
+                        new Thread(control, "AirPlaySync").start();
+                        return response;
+                    } catch (Exception | Error failure) {
+                        audioReceiver = null;
+                        audioControlServer = null;
+                        receiver.stop();
+                        control.stop();
+                        com.airplay.android.AudioOutput.flush();
+                        callback.onAudioStopped();
+                        throw failure;
                     }
-                    new Thread(receiver, "AirPlayAudio").start();
-                    new Thread(control, "AirPlaySync").start();
-
-                    airPlay.rtspSetupAudio(new ByteBufOutputStream(response.content()),
-                            receiver.getPort(), control.getPort());
-                    return response;
                 }
             }
             return response.setStatus(RtspResponseStatuses.NOT_IMPLEMENTED);
@@ -445,9 +448,9 @@ public class RtspControlServer {
                     volumeDb = db;
                     float gain = gainForDb(db);
                     Log.i(TAG, "Sender set the volume to " + db + "dB, gain " + gain);
-                    VideoHolder.setAudioVolume(gain);
+                    com.airplay.android.AudioOutput.volume(gain);
                 } catch (NumberFormatException e) {
-                    Log.w(TAG, "Could not read the volume out of '" + line + "'");
+                    Log.w(TAG, "Invalid sender volume");
                 }
             }
         }
@@ -467,9 +470,15 @@ public class RtspControlServer {
             if (info == null || info.getStreamType() == MediaStreamInfo.StreamType.AUDIO) {
                 endAudio();
             }
+            releaseIfIdle();
+        }
+
+        private void releaseIfIdle() {
             synchronized (sessionLock) {
                 if (owner == this && mirroringReceiver == null && audioReceiver == null) {
                     owner = null;
+                    volumeDb = 0f;
+                    com.airplay.android.AudioOutput.end();
                     com.airplay.android.PlaybackSession.get().release(this);
                 }
             }

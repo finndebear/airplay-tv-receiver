@@ -10,53 +10,69 @@ if (useReleaseKeystore) {
     keystorePropertiesFile.withInputStream { keystoreProperties.load(it) }
 }
 
+def lean = providers.gradleProperty("airplayOnly").orNull == "true"
+def receiverAbi = providers.gradleProperty("receiverAbi").orNull
+if (receiverAbi && !(receiverAbi in ['arm64-v8a', 'armeabi-v7a', 'x86_64'])) {
+    throw new GradleException("Unsupported receiver ABI")
+}
+
 android {
-    namespace 'com.airplay.android'
-    compileSdk 37
-    buildToolsVersion "37.0.0"
-    ndkVersion "30.0.16248370"
+    buildFeatures { buildConfig = true }
+    if (lean) {
+        sourceSets.main.resources.exclude 'upnp/**'
+        sourceSets.test.java.exclude '**/dlna/**'
+        sourceSets.release.manifest.srcFile 'src/airplayOnly/AndroidManifest.xml'
+        sourceSets.debug.manifest.srcFile 'src/airplayOnly/AndroidManifest.xml'
+    }
+
+    namespace = 'com.airplay.android'
+    compileSdk = 37
+    buildToolsVersion = "37.0.0"
+    ndkVersion = "30.0.16248370"
 
     signingConfigs {
         if (useReleaseKeystore) {
             release {
-                storeFile rootProject.file(keystoreProperties['storeFile'])
-                storePassword keystoreProperties['storePassword']
-                keyAlias keystoreProperties['keyAlias']
-                keyPassword keystoreProperties['keyPassword']
+                storeFile = rootProject.file(keystoreProperties['storeFile'])
+                storePassword = keystoreProperties['storePassword']
+                keyAlias = keystoreProperties['keyAlias']
+                keyPassword = keystoreProperties['keyPassword']
             }
         }
     }
 
     defaultConfig {
-        applicationId "com.airplay.android"
-        minSdk 26
-        targetSdk 33
-        versionCode 7
-        versionName "1.5.1"
+        applicationId = "com.airplay.android"
+        minSdk = 26
+        targetSdk = 37
+        buildConfigField "boolean", "DLNA", (!lean).toString()
+        versionCode = 8
+        versionName = "1.6.0"
 
-        // libVLC ships binaries for every ABI; the receivers this app targets are arm64 TVs,
-        // so dropping the others keeps the APK at a fraction of the size
+        // Default to both ARM ABIs. Single-ABI builds carry just one copy of libVLC.
         ndk {
-            abiFilters 'arm64-v8a', 'armeabi-v7a'
+            if (receiverAbi) abiFilters receiverAbi
+            else abiFilters 'arm64-v8a', 'armeabi-v7a'
         }
     }
 
     buildTypes {
         release {
-            minifyEnabled true
-            shrinkResources true
-            debuggable false
+            if (lean) proguardFiles 'airplay-only.pro'
+            minifyEnabled = true
+            shrinkResources = true
+            debuggable = false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
-            signingConfig useReleaseKeystore ? signingConfigs.release : null
+            signingConfig = useReleaseKeystore ? signingConfigs.release : null
         }
         debug {
-            minifyEnabled false
+            minifyEnabled = false
         }
     }
 
     compileOptions {
-        sourceCompatibility JavaVersion.VERSION_11
-        targetCompatibility JavaVersion.VERSION_11
+        sourceCompatibility = JavaVersion.VERSION_11
+        targetCompatibility = JavaVersion.VERSION_11
     }
 
     testOptions {
@@ -95,7 +111,8 @@ dependencies {
     implementation 'io.netty:netty-codec-http'
 
     // Full-featured playback for DLNA casts (AVI/XviD/MKV and friends the platform player chokes on)
-    implementation 'org.videolan.android:libvlc-all:3.7.8'
+    if (lean) compileOnly 'org.videolan.android:libvlc-all:3.7.8'
+    else implementation 'org.videolan.android:libvlc-all:3.7.8'
 
     testImplementation 'junit:junit:4.13.2'
 
@@ -150,5 +167,22 @@ dependencies {
         implementation 'org.jetbrains:annotations:26.1.0'
         implementation 'org.jspecify:jspecify:1.0.1'
         testImplementation 'org.hamcrest:hamcrest-core:3.0'
+    }
+}
+
+// Export resolved release coordinates for the offline SBOM and optional OSV check.
+// Defer resolution and pass only plain strings to the configuration-cache-safe task.
+tasks.register('receiverDependencies') {
+    def releaseModules = configurations.releaseRuntimeClasspath.incoming.artifacts.resolvedArtifacts.map { artifacts ->
+        artifacts.collect { it.id.componentIdentifier }
+            .findAll { it instanceof org.gradle.api.artifacts.component.ModuleComponentIdentifier }
+            .collect { "${it.group}:${it.module}:${it.version}".toString() }
+            .unique().sort()
+    }
+    def destination = layout.buildDirectory.file('reports/receiver-dependencies.txt')
+    inputs.property('modules', releaseModules)
+    outputs.file(destination)
+    doLast {
+        destination.get().asFile.text = releaseModules.get().join('\n') + '\n'
     }
 }

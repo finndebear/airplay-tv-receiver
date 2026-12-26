@@ -4,7 +4,7 @@ import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioTimestamp;
 import android.media.AudioTrack;
-import android.os.Build;
+import java.util.function.LongSupplier;
 import android.util.Log;
 
 /**
@@ -17,8 +17,8 @@ import android.util.Log;
 public class AudioPlayer {
     private static final String TAG = "AudioPlayer";
 
-    private final int SAMPLE_RATE;
-    private final int BYTES_PER_FRAME; // stereo, 16 bit
+    private final int sampleRate;
+    private final int bytesPerFrame;
 
     /** A fixed native ring bounds latency; the separate playback worker provides backpressure. */
     private static final int TARGET_BUFFER_MS = 200;
@@ -35,6 +35,9 @@ public class AudioPlayer {
     private boolean playbackStarted;
     private long prefillStartFrame;
     private int lastUnderrunCount;
+    private final AudioReserve reserve;
+    private int appliedRate;
+    private boolean rateUnavailable;
     private long rebufferCount;
     private long lastPcmNs;
 
@@ -56,19 +59,34 @@ public class AudioPlayer {
     /** AudioTrack timing estimate, excluding sender/network and external TV audio processing. */
     private static volatile int sOutputLatencyMs = -1;
 
-    public AudioPlayer() { this(44100, 2); }
+    private final LongSupplier clock;
+    private long stableSinceNs;
+    private long shortStarts;
+    private long writeRetries;
+    private static final long STABLE_NS = 120_000_000_000L;
+
+    AudioPlayer(int rate, int channels, AudioTrack track, LongSupplier clock) {
+        this.sampleRate = rate;
+        this.appliedRate = rate;
+        this.reserve = new AudioReserve(rate);
+        this.bytesPerFrame = channels * 2;
+        this.clock = clock;
+        this.audioTrack = track;
+        startFrames = rate * TARGET_BUFFER_MS / 1000;
+        maxBufferFrames = rate * MAX_BUFFER_MS / 1000;
+    }
+
     public AudioPlayer(int sampleRate, int channels) {
-        SAMPLE_RATE = sampleRate;
-        BYTES_PER_FRAME = channels * 2;
+        this(sampleRate, channels, null, System::nanoTime);
         try {
             int channelConfig = channels == 1 ? AudioFormat.CHANNEL_OUT_MONO : AudioFormat.CHANNEL_OUT_STEREO;
             int encoding = AudioFormat.ENCODING_PCM_16BIT;
 
-            int minBufferSize = AudioTrack.getMinBufferSize(SAMPLE_RATE, channelConfig, encoding);
+            int minBufferSize = AudioTrack.getMinBufferSize(sampleRate, channelConfig, encoding);
             if (minBufferSize <= 0) throw new IllegalStateException("Invalid AudioTrack minimum buffer");
-            minBufferFrames = (minBufferSize + BYTES_PER_FRAME - 1) / BYTES_PER_FRAME;
-            int requestedFrames = Math.max(SAMPLE_RATE * TARGET_BUFFER_MS / 1000, minBufferFrames * 2);
-            int bufferSize = Math.max(requestedFrames, SAMPLE_RATE * MAX_BUFFER_MS / 1000) * BYTES_PER_FRAME;
+            minBufferFrames = (minBufferSize + bytesPerFrame - 1) / bytesPerFrame;
+            int requestedFrames = Math.max(sampleRate * TARGET_BUFFER_MS / 1000, minBufferFrames * 2);
+            int bufferSize = Math.max(requestedFrames, sampleRate * MAX_BUFFER_MS / 1000) * bytesPerFrame;
 
             AudioAttributes attrs = new AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -76,7 +94,7 @@ public class AudioPlayer {
                     .build();
 
             AudioFormat format = new AudioFormat.Builder()
-                    .setSampleRate(SAMPLE_RATE)
+                    .setSampleRate(sampleRate)
                     .setChannelMask(channelConfig)
                     .setEncoding(encoding)
                     .build();
@@ -94,11 +112,33 @@ public class AudioPlayer {
             int granted = audioTrack.setBufferSizeInFrames(requestedFrames);
             if (granted <= 0) granted = audioTrack.getBufferSizeInFrames();
             startFrames = granted > 0 ? granted : requestedFrames;
-            Log.i(TAG, "AudioTrack initialized, buffer=" + (startFrames * 1000 / SAMPLE_RATE)
-                    + "ms, minimum=" + (minBufferFrames * 1000 / SAMPLE_RATE) + "ms");
-        } catch (Exception e) {
-            Log.e(TAG, "Failed to init AudioTrack", e);
+            if (audioTrack.getState() != AudioTrack.STATE_INITIALIZED)
+                throw new IllegalStateException("Audio output unavailable");
+        } catch (RuntimeException failure) {
+            if (audioTrack != null) audioTrack.release();
+            audioTrack = null;
+            throw failure;
         }
+    }
+
+    /** Old mixers can require a full ring even after play(). Complete a lone sound with silence. */
+    synchronized void startShortSound() {
+        if (audioTrack == null || playbackStarted || framesWritten == prefillStartFrame
+                || clock.getAsLong() - lastPcmNs < 220_000_000L) return;
+        int missing = (int) (startFrames - (framesWritten - prefillStartFrame));
+        if (missing > 0) writeAll(audioTrack, new byte[missing * bytesPerFrame], -1);
+        if (!playbackStarted) startPlayback(audioTrack);
+        shortStarts++;
+    }
+
+    /** Only give back extra starvation reserve, never the proven 200 ms startup buffer. */
+    private void reduceReserve(AudioTrack track, long now) {
+        int floor = Math.max(sampleRate * TARGET_BUFFER_MS / 1000, minBufferFrames * 2);
+        if (stableSinceNs == 0) stableSinceNs = now;
+        if (now - stableSinceNs < STABLE_NS || startFrames <= floor) return;
+        int granted = track.setBufferSizeInFrames(Math.max(floor, startFrames - sampleRate / 100));
+        if (granted > 0) startFrames = granted;
+        stableSinceNs = now;
     }
 
     /**
@@ -133,7 +173,7 @@ public class AudioPlayer {
         if (track == null || audio.length == 0) return;
         try {
             packetCount++;
-            long nowNs = System.nanoTime();
+            long nowNs = clock.getAsLong();
             int underruns = track.getUnderrunCount();
             if (playbackStarted && underruns > lastUnderrunCount) {
                 // After a sender pause, an empty track restarts on the first small packet.
@@ -141,31 +181,45 @@ public class AudioPlayer {
                 track.pause();
                 // Grow only for starvation during active delivery, never for a normal long pause.
                 if (lastPcmNs != 0 && nowNs - lastPcmNs < 500_000_000L && startFrames < maxBufferFrames) {
-                    int requested = Math.min(maxBufferFrames, startFrames + SAMPLE_RATE * 40 / 1000);
+                    int requested = Math.min(maxBufferFrames, startFrames + sampleRate * 40 / 1000);
                     int granted = track.setBufferSizeInFrames(requested);
                     if (granted > 0) startFrames = granted;
                 }
                 playbackStarted = false;
                 prefillStartFrame = framesWritten;
+                stableSinceNs = 0;
+                reserve.reset();
                 rebufferCount++;
                 sOutputLatencyMs = -1;
                 AvSync.onAudioStopped();
             }
             lastUnderrunCount = underruns;
+            if (nowNs - lastPcmNs > 500_000_000L) stableSinceNs = 0;
+            if (playbackStarted) reduceReserve(track, nowNs);
             lastPcmNs = nowNs;
 
             // The native ring bounds the output queue; this worker waits briefly for free space.
             // Always attempt writes after an underrun: they restart a disabled AudioTrack.
             writeAll(track, audio, rtpTime);
 
+            if (playbackStarted && !rateUnavailable && packetCount % 4 == 0) {
+                int requested = reserve.rate(nowNs, queuedFrames(track), startFrames);
+                if (requested != 0 && requested != appliedRate) {
+                    // Unsupported rates must never interrupt an otherwise usable output.
+                    try {
+                        if (track.setPlaybackRate(requested) == AudioTrack.SUCCESS) appliedRate = requested;
+                        else rateUnavailable = true;
+                    } catch (RuntimeException unsupported) { rateUnavailable = true; }
+                }
+            }
             if (playbackStarted && packetCount % CLOCK_POLL_PACKETS == 0) {
                 publishAudioClock(track);
             }
             if (playbackStarted && packetCount % 500 == 0) {
-                reportLatency(track, queuedFrames(track));
+                reportLatency(track);
             }
         } catch (Exception e) {
-            Log.e(TAG, "Error writing audio", e);
+            throw new IllegalStateException("Audio output failed", e);
         }
     }
 
@@ -176,15 +230,15 @@ public class AudioPlayer {
     private void writeAll(AudioTrack track, byte[] audio, long rtpTime) {
         // Pin this packet's first sample to its position in the track before writing it, so the
         // playback position can later be read back as a point on the sender's timeline
-        long senderUs = AvSync.senderUsForRtp(rtpTime);
+        long senderUs = rtpTime < 0 ? AvSync.NO_TIME : AvSync.senderUsForRtp(rtpTime);
         long firstFrame = framesWritten;
 
         int offset = 0;
-        long deadline = System.nanoTime() + MAX_WRITE_WAIT_NS;
+        long deadline = clock.getAsLong() + MAX_WRITE_WAIT_NS;
         while (offset < audio.length && !Thread.currentThread().isInterrupted()) {
             int written = track.write(audio, offset, audio.length - offset,
                     AudioTrack.WRITE_NON_BLOCKING);
-            if (written < 0) { Log.w(TAG, "AudioTrack.write failed: " + written); break; }
+            if (written < 0) throw new IllegalStateException("AudioTrack.write failed: " + written);
             if (written == 0) {
                 if (!playbackStarted) {
                     // pause() preserves queued PCM; the ring may fill before a whole new
@@ -192,13 +246,15 @@ public class AudioPlayer {
                     startPlayback(track);
                     continue;
                 }
-                if (System.nanoTime() >= deadline) break;
+                if (clock.getAsLong() >= deadline) break;
                 // This is the dedicated playback thread, never the UDP or codec worker.
-                java.util.concurrent.locks.LockSupport.parkNanos(1_000_000L);
+                writeRetries++;
+                long remainingNs = (audio.length - offset) * 1_000_000_000L / (bytesPerFrame * sampleRate);
+                java.util.concurrent.locks.LockSupport.parkNanos(Math.min(4_000_000L, remainingNs));
                 continue;
             }
             offset += written;
-            if (!playbackStarted && framesWritten + offset / BYTES_PER_FRAME - prefillStartFrame >= startFrames) {
+            if (!playbackStarted && framesWritten + offset / bytesPerFrame - prefillStartFrame >= startFrames) {
                 // A partial write can fill the ring. Start now so the rest of this packet can
                 // drain into it instead of waiting for a deadline on a track still stopped.
                 startPlayback(track);
@@ -208,7 +264,7 @@ public class AudioPlayer {
             anchorFrame = firstFrame;
             anchorSenderUs = senderUs;
         }
-        framesWritten += offset / BYTES_PER_FRAME;
+        framesWritten += offset / bytesPerFrame;
         if (offset < audio.length) droppedPackets++;
     }
 
@@ -232,7 +288,7 @@ public class AudioPlayer {
             return;
         }
         long senderUs = anchorSenderUs
-                + (ts.framePosition - anchorFrame) * 1_000_000L / SAMPLE_RATE;
+                + (ts.framePosition - anchorFrame) * 1_000_000L / sampleRate;
         AvSync.onAudioPresenting(ts.nanoTime, senderUs);
     }
 
@@ -250,20 +306,16 @@ public class AudioPlayer {
     }
 
     /** Estimates write-position timing from AudioTrack, excluding sender/network and TV processing. */
-    private void reportLatency(AudioTrack track, long queued) {
+    private void reportLatency(AudioTrack track) {
         int totalMs = -1;
         AudioTimestamp ts = new AudioTimestamp();
         if (track.getTimestamp(ts) && ts.framePosition > 0 && ts.framePosition <= framesWritten
                 && Math.abs(System.nanoTime() - ts.nanoTime) <= 500_000_000L) {
             long aheadFrames = framesWritten - ts.framePosition;
-            long presentedAtNs = ts.nanoTime + aheadFrames * 1_000_000_000L / SAMPLE_RATE;
+            long presentedAtNs = ts.nanoTime + aheadFrames * 1_000_000_000L / sampleRate;
             totalMs = (int) Math.max(0, (presentedAtNs - System.nanoTime()) / 1_000_000L);
         }
         sOutputLatencyMs = totalMs;
-        int underruns = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N ? track.getUnderrunCount() : -1;
-        Log.i(TAG, "Packet #" + packetCount + ": queued=" + (queued * 1000 / SAMPLE_RATE)
-                + "ms, output=" + totalMs + "ms, dropped=" + droppedPackets
-                + ", underruns=" + underruns + ", head=" + lastHead);
     }
 
     /**
@@ -278,6 +330,10 @@ public class AudioPlayer {
         out.println("audio_frames_written=" + framesWritten);
         out.println("audio_playback_started=" + playbackStarted);
         out.println("audio_packets_dropped=" + droppedPackets);
+        out.println("audio_playback_rate=" + appliedRate);
+        out.println("audio_rate_unavailable=" + rateUnavailable);
+        out.println("audio_short_starts=" + shortStarts);
+        out.println("audio_write_retries=" + writeRetries);
         out.println("audio_rebuffers=" + rebufferCount);
         out.println("audio_output_latency_ms=" + sOutputLatencyMs);
         AudioTrack track = audioTrack;

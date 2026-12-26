@@ -93,6 +93,18 @@ public class AudioStreamInfo implements MediaStreamInfo {
             this.code = code;
         }
 
+        public boolean isAacEld() {
+            switch (this) {
+                case AAC_ELD_44100_2: case AAC_ELD_48000_2:
+                case AAC_ELD_44100_1: case AAC_ELD_48000_1:
+                case AAC_ELD_16000_1: case AAC_ELD_24000_1:
+                    return true;
+                default: return false;
+            }
+        }
+
+        public long code() { return code; }
+
         public static AudioFormat fromCode(long code) {
             for (AudioFormat format : AudioFormat.values()) {
                 if (format.code == code) {

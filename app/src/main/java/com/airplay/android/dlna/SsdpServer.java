@@ -6,7 +6,11 @@ import java.io.IOException;
 import java.net.DatagramPacket;
 import java.net.InetAddress;
 import java.net.MulticastSocket;
-import java.net.SocketTimeoutException;
+import java.net.NetworkInterface;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -31,6 +35,9 @@ final class SsdpServer {
     private final AtomicBoolean running = new AtomicBoolean();
     private Thread listenerThread;
     private MulticastSocket socket;
+    private final ScheduledThreadPoolExecutor timer = new ScheduledThreadPoolExecutor(1);
+    private final Map<InetAddress,Integer> replies = new HashMap<>();
+    private long windowStart;
 
     /** Service types this device answers to, in the order NOTIFY packets announce them. */
     private static final String[] SEARCH_TARGETS = {
@@ -47,12 +54,16 @@ final class SsdpServer {
         this.uuid = uuid;
     }
 
-    void start() throws IOException {
+    void start(InetAddress address) throws IOException {
         if (!running.compareAndSet(false, true)) return;
         socket = new MulticastSocket(SSDP_PORT);
         socket.setReuseAddress(true);
+        socket.setNetworkInterface(NetworkInterface.getByInetAddress(address));
         socket.joinGroup(InetAddress.getByName(SSDP_ADDRESS));
-        socket.setSoTimeout(500);
+        timer.scheduleWithFixedDelay(() -> {
+            try { if (running.get()) announceAlive(); }
+            catch (IOException failure) { if (running.get()) Log.w(TAG, "SSDP refresh failed", failure); }
+        }, 45, 45, TimeUnit.SECONDS);
 
         listenerThread = new Thread(this::receiveLoop, "ssdp-listener");
         listenerThread.setDaemon(true);
@@ -64,6 +75,8 @@ final class SsdpServer {
 
     void stop() {
         if (!running.compareAndSet(true, false)) return;
+        timer.shutdownNow();
+        if (socket == null) return;
         try {
             announceByeBye();
         } catch (IOException e) {
@@ -74,26 +87,12 @@ final class SsdpServer {
         Log.i(TAG, "SSDP stopped");
     }
 
-    /** Alive notifications repeat on this many receive-loop ticks (ticks are soTimeout ms apart). */
-    private static final int ALIVE_PERIOD_TICKS = 60; // 60 × 500 ms = 30 s
-    private int tickCounter;
-
     private void receiveLoop() {
         byte[] buffer = new byte[2048];
         while (running.get()) {
             DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
             try {
                 socket.receive(packet);
-            } catch (SocketTimeoutException e) {
-                if (++tickCounter >= ALIVE_PERIOD_TICKS) {
-                    tickCounter = 0;
-                    try {
-                        announceAlive();
-                    } catch (IOException e2) {
-                        Log.w(TAG, "periodic alive failed", e2);
-                    }
-                }
-                continue;
             } catch (IOException e) {
                 if (running.get()) Log.w(TAG, "receive failed", e);
                 return;
@@ -117,25 +116,23 @@ final class SsdpServer {
     /** ssdp:all means "everything you have"; anything else must match one advertised target. */
     private static boolean matches(String target, String advertised) {
         return target.equals("ssdp:all") || target.equals(advertised)
-                || (target.equals("ssdp:rootdevice") && advertised.equals("upnp:rootdevice"))
-                || (target.startsWith("uuid:") && advertised.startsWith("uuid:"));
+                || (target.equals("ssdp:rootdevice") && advertised.equals("upnp:rootdevice"));
     }
 
     private void scheduleReply(DatagramPacket query, String target, int maxDelayMs) {
-        int delay = maxDelayMs > 0 ? random.nextInt(maxDelayMs) : 0;
-        Thread t = new Thread(() -> {
-            try {
-                Thread.sleep(delay);
+        long now = System.nanoTime();
+        if (now - windowStart >= 1_000_000_000L) { windowStart = now; replies.clear(); }
+        InetAddress address = query.getAddress();
+        int count = replies.getOrDefault(address, 0);
+        if (count >= 24 || replies.size() >= 128 || timer.getQueue().size() >= 128) return;
+        replies.put(address, count + 1);
+        try {
+            timer.schedule(() -> {
                 if (!running.get()) return;
-                Log.i(TAG, "SSDP reply -> " + query.getAddress().getHostAddress() + ":" + query.getPort()
-                        + " ST=" + target);
-                sendUnicast(query.getAddress(), query.getPort(), buildResponse(target));
-            } catch (InterruptedException | IOException e) {
-                // socket closing or thread interrupted during shutdown
-            }
-        }, "ssdp-reply");
-        t.setDaemon(true);
-        t.start();
+                try { sendUnicast(address, query.getPort(), buildResponse(target)); }
+                catch (IOException ignored) { /* interface went away */ }
+            }, random.nextInt(maxDelayMs), TimeUnit.MILLISECONDS);
+        } catch (java.util.concurrent.RejectedExecutionException stopped) { /* shutting down */ }
     }
 
     private String buildResponse(String st) {

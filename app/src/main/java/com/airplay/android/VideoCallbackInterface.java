@@ -6,7 +6,7 @@ public interface VideoCallbackInterface {
     default boolean approveSender(String identity, String address) { return true; }
     void onVideo(byte[] video, long ptsUs);
     void onVideoFormat(int width, int height);
-    /** @param rtpTime sender's 44100Hz timestamp of these samples, used to line them up with video */
+    /** @param rtpTime sender timestamp at the negotiated sample rate, used to line them up with video */
     void onAudio(byte[] audio, long rtpTime);
     void onAudioFormat(int sampleRate, int channels);
     void onSpsPps(byte[] spsPps);

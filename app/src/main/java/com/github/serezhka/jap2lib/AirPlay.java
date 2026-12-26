@@ -31,13 +31,10 @@ public class AirPlay {
      */
     public static void initializeIdentity(java.io.File directory, String name) throws Exception {
         Pairing.initialize(directory, name);
+        Pairing.serverInfo();
     }
     public static String publicKeyHex() { return Pairing.publicKeyHex(); }
     public static String identityId() { return Pairing.identityId(); }
-
-    public static void prewarmCrypto() {
-        Pairing.prewarm();
-    }
 
     /**
      * {@code /info}

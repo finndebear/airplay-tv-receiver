@@ -11,7 +11,7 @@ import static org.junit.Assert.*;
 public class DlnaSessionTest {
     private static class Player implements DlnaController.Player {
         int plays;
-        public void onPlay(String uri, String title) { plays++; }
+        public void onPlay(String uri, String title, long generation, boolean paused) { plays++; }
         public void onPauseRequested() {}
         public void onResumeRequested() {}
         public void onStopRequested() {}
@@ -26,7 +26,7 @@ public class DlnaSessionTest {
         FullHttpRequest request = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.POST,
                 "/control/AVTransport", Unpooled.copiedBuffer(
                         "<u:SetAVTransportURI xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\">"
-                        + "<CurrentURI>http://sender/video.mp4</CurrentURI></u:SetAVTransportURI>", StandardCharsets.UTF_8));
+                        + "<InstanceID>0</InstanceID><CurrentURI>http://192.168.1.1/video.mp4</CurrentURI></u:SetAVTransportURI>", StandardCharsets.UTF_8));
         request.headers().set("SOAPACTION", "urn:schemas-upnp-org:service:AVTransport:1#SetAVTransportURI");
         try {
             channel.writeInbound(request);
@@ -47,6 +47,7 @@ public class DlnaSessionTest {
         Object airPlay = new Object();
         try {
             assertTrue(controller.onSetUri("http://sender/movie", null));
+            assertTrue(controller.onPlay());
             controller.attachPlayer(player);
             controller.onPause();
             assertEquals(1, player.plays);
@@ -66,6 +67,7 @@ public class DlnaSessionTest {
         Object airPlay = new Object();
         try {
             assertTrue(controller.onSetUri("http://sender/movie", null));
+            assertTrue(controller.onPlay());
             controller.attachPlayer(old);
             controller.attachPlayer(replacement);
             controller.detachPlayer(old);

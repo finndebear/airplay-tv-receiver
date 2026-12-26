@@ -16,7 +16,7 @@ public class AudioPlayerTest {
  }
  private static Field field(String name)throws Exception{Field f=AudioPlayer.class.getDeclaredField(name);f.setAccessible(true);return f;}
  private static AudioPlayer player(Track track)throws Exception{
-  AudioPlayer p=new AudioPlayer(44100,2);field("audioTrack").set(p,track);field("playbackStarted").setBoolean(p,true);return p;
+  AudioPlayer p=new AudioPlayer(44100,2,track,System::nanoTime);field("playbackStarted").setBoolean(p,true);return p;
  }
  @Test public void stalledHeadNeverPreventsTheWriteThatRestartsAudioTrack()throws Exception{
   Track t=new Track();AudioPlayer p=player(t);field("framesWritten").setLong(p,100000);
@@ -74,5 +74,21 @@ public class AudioPlayerTest {
   field("lastPcmNs").setLong(p,System.nanoTime()-1_000_000_000L);t.underruns=1;
   p.play(new byte[1920],0);
   assertEquals(0,t.requestedBuffer);assertEquals(5292,field("startFrames").getInt(p));
+ }
+
+ @Test public void isolatedSoundIsPaddedOnceAfterDeadline() throws Exception {
+  Track track=new Track();long[] now={1};
+  AudioPlayer p=new AudioPlayer(44100,2,track,()->now[0]);
+  p.play(new byte[1920],0);
+  now[0]+=210_000_000L;p.startShortSound();assertEquals(0,track.starts);
+  now[0]+=20_000_000L;p.startShortSound();p.startShortSound();
+  assertEquals(1,track.starts);assertEquals(8820,field("framesWritten").getLong(p));
+ }
+ @Test public void stableStreamOnlyReclaimsExtraReserve() throws Exception {
+  Track track=new Track();long[] now={1};
+  AudioPlayer p=new AudioPlayer(44100,2,track,()->now[0]);
+  field("playbackStarted").setBoolean(p,true);field("startFrames").setInt(p,10584);
+  for(int i=0;i<2000;i++){p.play(new byte[4],0);now[0]+=400_000_000L;}
+  assertEquals(8820,track.requestedBuffer);
  }
 }

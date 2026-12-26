@@ -1,268 +1,249 @@
 package com.airplay.android.dlna;
 
-import android.content.Context;
-import android.content.Intent;
 import android.os.Handler;
 import android.os.Looper;
-import android.text.TextUtils;
-import android.util.Log;
-
-import java.util.concurrent.atomic.AtomicReference;
+import com.airplay.android.PlaybackSession;
+import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/**
- * Bridge between the DLNA control plane (SOAP actions arriving in {@link DlnaRenderer}) and
- * whatever is actually playing the media ({@link DlnaPlayerActivity}).
- *
- * <p>A control point sends {@code SetAVTransportURI} and {@code Play} in quick succession,
- * often before the player activity has finished starting. The controller therefore keeps the
- * last requested state and replays it to the player as soon as one attaches.
- */
+/** Serializes SOAP and remote commands. Only the main thread touches a player. */
 public final class DlnaController {
-
-    private static final String TAG = "DlnaController";
-    /** UPnP transport states the control point polls for. */
     public static final String STATE_STOPPED = "STOPPED";
     public static final String STATE_PLAYING = "PLAYING";
     public static final String STATE_PAUSED = "PAUSED_PLAYBACK";
     public static final String STATE_TRANSITIONING = "TRANSITIONING";
 
-    /** Implemented by the player activity while it is on screen. */
     public interface Player {
-        void onPlay(String uri, String title);
-
+        void onPlay(String uri, String title, long generation, boolean paused);
         void onPauseRequested();
-
         void onResumeRequested();
-
         void onStopRequested();
-
         void onSeek(long positionMs);
-
         void onVolume(int percent);
     }
 
-    public interface PlaybackListener { void onActive(boolean active); }
+    public interface Host {
+        void active(boolean active);
+        void launch(String title);
+        boolean approve(String address);
+    }
+
+    static final class Snapshot {
+        final String uri, transport;
+        final boolean error;
+        final long position, duration, generation;
+
+        Snapshot(DlnaController c) {
+            uri = c.uri;
+            transport = c.transport;
+            error = c.error;
+            position = c.position;
+            duration = c.duration;
+            generation = c.generation;
+        }
+    }
 
     private static final DlnaController INSTANCE = new DlnaController();
-    private static final Pattern TITLE_PATTERN = Pattern.compile(
-            "<dc:title>(.*?)</dc:title>", Pattern.DOTALL | Pattern.CASE_INSENSITIVE);
-    /** hh:mm:ss[:frac] as the UPnP timing format. */
-    private static final Pattern TIME_PATTERN = Pattern.compile(
-            "(\\d+):(\\d{1,2}):(\\d{1,2})(?:\\.\\d+)?");
-
-    private final AtomicReference<Player> player = new AtomicReference<>();
+    private static final Pattern TITLE = Pattern.compile("<dc:title>(.*?)</dc:title>", Pattern.DOTALL);
+    private static final Pattern TIME = Pattern.compile("([0-9]+):([0-5]?[0-9]):([0-5]?[0-9])(?:\\.([0-9]+))?");
     private final Handler main = new Handler(Looper.getMainLooper());
-
-    /** Application context, set once by the hosting service and used to launch the player. */
-    private volatile Context hostContext;
-    private volatile String currentUri;
-    private volatile String currentTitle = "";
-    private volatile String transportState = STATE_STOPPED;
-    /** Set while an activity start is in flight, cleared once the player takes over. */
-    private volatile boolean launchPending;
-    private final java.util.concurrent.atomic.AtomicInteger commands = new java.util.concurrent.atomic.AtomicInteger();
-    private PlaybackListener playbackListener;
-    private boolean ownsSession;
-    private volatile long positionMs;
-    private volatile long durationMs;
-
-    public static DlnaController get() {
-        return INSTANCE;
-    }
-
-    public void setHostContext(Context context) {
-        hostContext = context.getApplicationContext();
-    }
-
-    public synchronized void setPlaybackListener(PlaybackListener listener) {
-        playbackListener = listener;
-        if (listener != null) listener.onActive(ownsSession);
-    }
-
-    private synchronized boolean acquirePlayback() {
-        if (!com.airplay.android.PlaybackSession.get().acquire(this)) return false;
-        ownsSession = true;
-        if (playbackListener != null) playbackListener.onActive(true);
-        return true;
-    }
-
-    private synchronized void releasePlayback() {
-        com.airplay.android.PlaybackSession.get().release(this);
-        ownsSession = false;
-        if (playbackListener != null) playbackListener.onActive(false);
-    }
-
-    public void attachPlayer(Player p) {
-        launchPending = false;
-        if (STATE_STOPPED.equals(transportState) || !acquirePlayback()) {
-            p.onStopRequested();
-            if (player.get() == null) releasePlayback();
-            return;
-        }
-        player.set(p);
-        // A fresh player always starts from the requested URI; a pause that arrives later is
-        // delivered through onPause, so no paused state needs to be replayed here
-        if (currentUri != null) {
-            p.onPlay(currentUri, currentTitle);
-        }
-    }
-
-    public void detachPlayer(Player p) {
-        if (player.compareAndSet(p, null)) releasePlayback();
-    }
-
-    /** Called by the renderer thread. */
-    public boolean onSetUri(String uri, String metadata) {
-        if (!acquirePlayback()) return false;
-        int command = commands.incrementAndGet();
-        currentUri = uri;
-        currentTitle = extractTitle(metadata, uri);
-        durationMs = 0;
-        positionMs = 0;
-        transportState = STATE_TRANSITIONING;
-        main.post(() -> {
-            if (commands.get() != command) return;
-            Player p = player.get();
-            if (p != null) {
-                // A second SetURI while the player is open (next track, corrected URL):
-                // switch the running player straight over to the new item
-                p.onPlay(uri, currentTitle);
-            } else {
-                launchPlayerIfPossible();
+    private Host host;
+    private Player player;
+    private String uri = "", title = "", transport = STATE_STOPPED;
+    private boolean owns, paused, launching, error, muted, closing, appliedPause;
+    private int volume = 100;
+    private float focus = 1;
+    private long position, duration, generation, pendingSeek = -1;
+    private long appliedGeneration = -1;
+    private final Runnable timeout = () -> {
+        synchronized (this) {
+            if (launching && player == null) {
+                onStopPlayback();
+                error = true;
             }
-        });
-        Log.i(TAG, "SetURI: " + uri);
-        return true;
+        }
+    };
+
+    public static DlnaController get() { return INSTANCE; }
+    synchronized Snapshot snapshot() { return new Snapshot(this); }
+    public synchronized void setHost(Host value) { host = value; }
+    synchronized boolean approved(String address) { return host != null && host.approve(address); }
+
+    private void release() {
+        launching = false;
+        main.removeCallbacks(timeout);
+        if (!owns) return;
+        owns = false;
+        PlaybackSession.get().release(this);
+        if (host != null) host.active(false);
     }
 
-    public boolean onPlay() {
-        if (currentUri == null || currentUri.isEmpty()) return true;
-        if (!acquirePlayback()) return false;
-        int command = commands.get();
-        transportState = STATE_PLAYING;
-        main.post(() -> {
-            if (commands.get() != command) return;
-            Player p = player.get();
-            if (p != null) {
-                p.onResumeRequested();
+    public void attachPlayer(Player next) {
+        long version;
+        synchronized (this) {
+            version = generation;
+            if (owns && !closing && !STATE_STOPPED.equals(transport)) {
+                launching = false;
+                main.removeCallbacks(timeout);
+                player = next;
+                appliedGeneration = -1;
             } else {
-                launchPlayerIfPossible();
+                main.post(next::onStopRequested);
+                return;
             }
-        });
+        }
+        apply(next, version);
+    }
+
+    public synchronized void detachPlayer(Player old) {
+        if (old != player) return;
+        player = null;
+        closing = false;
+        transport = STATE_STOPPED;
+        generation++;
+        release();
+    }
+
+    public synchronized boolean onSetUri(String next, String metadata) {
+        if (!PlaybackSession.get().availableTo(this)) return false;
+        boolean active = !STATE_STOPPED.equals(transport);
+        uri = next;
+        Matcher m = TITLE.matcher(metadata == null ? "" : metadata);
+        title = m.find() ? m.group(1).trim().replace("&amp;", "&") : "";
+        position = duration = 0;
+        pendingSeek = -1;
+        error = false;
+        generation++;
+        if (active) {
+            transport = paused ? STATE_PAUSED : STATE_TRANSITIONING;
+            dispatch();
+        } else if (player != null) dispatch();
         return true;
     }
 
-    public void onPause() {
-        transportState = STATE_PAUSED;
-        Player p = player.get();
-        if (p != null) main.post(p::onPauseRequested);
+    public synchronized boolean onPlay() {
+        if (closing || uri.isEmpty() || !PlaybackSession.get().acquire(this)) return false;
+        if (!owns && host != null) host.active(true);
+        owns = true;
+        error = paused = false;
+        if (!STATE_PLAYING.equals(transport)) transport = STATE_TRANSITIONING;
+        dispatch();
+        return true;
     }
 
-    public void onStopPlayback() {
-        commands.incrementAndGet();
-        transportState = STATE_STOPPED;
-        Player p = player.get();
-        if (p != null) main.post(p::onStopRequested);
-        else if (!launchPending) releasePlayback();
+    public synchronized boolean onPause() {
+        if (!owns || STATE_STOPPED.equals(transport)) return false;
+        paused = true;
+        transport = STATE_PAUSED;
+        dispatch();
+        return true;
     }
 
-    /** @param positionMs absolute position within the media. */
-    public void onSeek(long positionMs) {
-        Player p = player.get();
-        if (p != null) main.post(() -> p.onSeek(positionMs));
+    public synchronized void onStopPlayback() {
+        generation++;
+        transport = STATE_STOPPED;
+        paused = false;
+        pendingSeek = -1;
+        position = 0;
+        if (player == null) release();
+        else dispatch(); // retain the screen until native teardown finishes
     }
 
-    public void onVolume(int percent) {
-        Player p = player.get();
-        if (p != null) main.post(() -> p.onVolume(percent));
+    public synchronized void onSeek(long ms) { pendingSeek = ms; dispatch(); }
+    public synchronized void onVolume(int percent) { volume = Math.max(0, Math.min(100, percent)); dispatch(); }
+    public synchronized void focus(float value) { focus = value; dispatch(); }
+    synchronized void mute(boolean value) { muted = value; dispatch(); }
+    synchronized boolean muted() { return muted; }
+    synchronized int volume() { return volume; }
+
+    private void dispatch() {
+        long version = generation;
+        Player target = player;
+        main.post(() -> apply(target, version));
     }
 
-    /** Launched on the main thread; honours the overlay permission, falls back to a notification. */
-    private void launchPlayerIfPossible() {
-        if (player.get() != null || launchPending || TextUtils.isEmpty(currentUri)) return;
-        if (hostContext == null) {
-            Log.w(TAG, "No host context yet, cannot launch the player");
-            return;
+    /** Snapshot on the main thread. Native player calls must never block SOAP reads. */
+    private void apply(Player target, long version) {
+        Host launch;
+        String nextUri, label;
+        boolean stop, load, pause, changePause;
+        int level;
+        long seek;
+        synchronized (this) {
+            if (version != generation || target != player || closing) return;
+            stop = STATE_STOPPED.equals(transport);
+            if (target == null) {
+                if (stop || launching || host == null) return;
+                launching = true;
+                main.postDelayed(timeout, 30000);
+            }
+            closing = stop;
+            launch = host;
+            label = title;
+            nextUri = uri;
+            pause = paused;
+            level = muted ? 0 : Math.round(volume * focus);
+            load = appliedGeneration != generation;
+            changePause = load || appliedPause != pause;
+            if (target != null) {
+                appliedPause = pause;
+                appliedGeneration = version;
+            }
+            seek = pendingSeek;
+            if (target != null) pendingSeek = -1;
         }
-        launchPending = true;
-        String title = TextUtils.isEmpty(currentTitle)
-                ? hostContext.getString(com.airplay.android.R.string.dlna_playing)
-                : currentTitle;
-        // When the TV is busy with something else and the overlay permission is not granted,
-        // only a notification goes out - let later SetURI calls retry instead of blocking
-        boolean started = com.airplay.android.AirPlayService.launchUi(hostContext,
-                DlnaPlayerActivity.class, title);
-        if (!started) {
-            launchPending = false;
-            releasePlayback();
+        if (target == null) {
+            launch.launch(label);
+        } else if (stop) {
+            target.onStopRequested();
+        } else {
+            target.onVolume(level);
+            if (load) target.onPlay(nextUri, label, version, pause);
+            if (!current(target, version)) return;
+            if (seek >= 0) target.onSeek(seek);
+            if (changePause) {
+                if (pause) target.onPauseRequested();
+                else target.onResumeRequested();
+            }
         }
     }
 
-    /** Called from the player once it is on screen and ready to take calls. */
-    public void onPlaybackStarted(long durationMs) {
-        this.durationMs = durationMs;
-        transportState = STATE_PLAYING;
+    synchronized boolean current(Player p, long version) { return p == player && generation == version; }
+
+    synchronized void started(Player p, long version, long length) {
+        if (!current(p, version)) return;
+        duration = Math.max(0, length);
+        transport = paused ? STATE_PAUSED : STATE_PLAYING;
     }
 
-    public void onPlaybackProgress(long positionMs, long durationMs) {
-        this.positionMs = positionMs;
-        if (durationMs > 0) this.durationMs = durationMs;
+    synchronized void progress(Player p, long version, long ms, long length) {
+        if (!current(p, version)) return;
+        position = Math.max(0, ms);
+        if (length > 0) duration = length;
     }
 
-    /** Player reached the end of the stream on its own. */
-    public void onPlaybackEnded() {
-        transportState = STATE_STOPPED;
-        positionMs = 0;
+    synchronized void ended(Player p, long version, boolean failure) {
+        if (current(p, version)) {
+            error = failure;
+            onStopPlayback();
+        }
     }
 
-    public void onPlaybackPaused() {
-        transportState = STATE_PAUSED;
-    }
-
-    public void onPlaybackStopped() {
-        transportState = STATE_STOPPED;
-    }
-
-    public String getTransportState() {
-        return transportState;
-    }
-
-    public String getCurrentUri() {
-        return currentUri == null ? "" : currentUri;
-    }
-
-    public long getPositionMs() {
-        return positionMs;
-    }
-
-    public long getDurationMs() {
-        return durationMs;
-    }
-
-    /** UPnP wants {@code H:MM:SS}; unknown duration is reported as {@code 0:00:00}. */
     public static String formatClock(long ms) {
-        long totalSeconds = Math.max(0, ms) / 1000;
-        return String.format("%d:%02d:%02d", totalSeconds / 3600, (totalSeconds % 3600) / 60,
-                totalSeconds % 60);
+        long seconds = Math.max(0, ms) / 1000;
+        return String.format(Locale.ROOT, "%d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60);
     }
 
-    /** Inverse of {@link #formatClock(long)}; returns -1 when the value is not a clock. */
-    public static long parseClock(String value) {
-        if (value == null) return -1;
-        Matcher m = TIME_PATTERN.matcher(value.trim());
+    public static long parseClock(String input) {
+        if (input == null) return -1;
+        Matcher m = TIME.matcher(input.trim());
         if (!m.matches()) return -1;
-        return Long.parseLong(m.group(1)) * 3600_000L + Long.parseLong(m.group(2)) * 60_000L
-                + Long.parseLong(m.group(3)) * 1000L;
-    }
-
-    private static String extractTitle(String metadata, String fallback) {
-        if (metadata == null) return fallback;
-        Matcher m = TITLE_PATTERN.matcher(metadata);
-        String title = m.find() ? m.group(1).trim() : "";
-        if (title.isEmpty()) return fallback;
-        return title.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
-                .replace("&quot;", "\"").replace("&apos;", "'");
+        try {
+            long base = Math.multiplyExact(Long.parseLong(m.group(1)), 3600000L);
+            String fraction = m.group(4) == null ? "000" : (m.group(4) + "000").substring(0, 3);
+            return Math.addExact(base, Long.parseLong(m.group(2)) * 60000L
+                    + Long.parseLong(m.group(3)) * 1000L + Long.parseLong(fraction));
+        } catch (NumberFormatException | ArithmeticException invalid) { return -1; }
     }
 }

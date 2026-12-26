@@ -16,7 +16,7 @@ public class BootReceiver extends BroadcastReceiver {
     @Override
     public void onReceive(Context context, Intent intent) {
         if (!Intent.ACTION_BOOT_COMPLETED.equals(intent.getAction())) return;
-        if (AirPlayService.userStopped) {
+        if (ReceiverSettings.stopped(context) || !ReceiverSettings.prefs(context).getBoolean("boot", true)) {
             Log.i(TAG, "Receiver was stopped by hand before shutdown, staying down");
             return;
         }

@@ -30,12 +30,17 @@ public class AudioControlServer implements Runnable {
 
     private volatile DatagramSocket socket;
     private int port;
-    private int syncCount;
+    private final java.net.InetAddress local, peer;
+
+    AudioControlServer(java.net.InetAddress local, java.net.InetAddress peer) {
+        this.local = local;
+        this.peer = peer;
+    }
     /** Set by {@link #stop()} so the loop can tell a shutdown apart from a real failure. */
     private volatile boolean stopping;
 
     public void open() throws Exception {
-        socket = new DatagramSocket(new InetSocketAddress(0));
+        socket = new DatagramSocket(new InetSocketAddress(local, 0));
         port = socket.getLocalPort();
     }
 
@@ -48,6 +53,7 @@ public class AudioControlServer implements Runnable {
             while (!stopping) {
                 packet.setLength(buf.length);
                 socket.receive(packet);
+                if (peer != null && !peer.equals(packet.getAddress())) continue;
 
                 int len = packet.getLength();
                 if (len < 2) continue;
@@ -71,7 +77,7 @@ public class AudioControlServer implements Runnable {
     }
 
     /** Ends the session by closing the socket the loop is blocked reading from. */
-    public void stop() {
+    public synchronized void stop() {
         stopping = true;
         if (socket != null) socket.close();
     }
@@ -81,17 +87,13 @@ public class AudioControlServer implements Runnable {
      * 16..19. Bytes 4..7 hold the same instant minus the announced latency, which is of no use
      * here because the delay of our own output is measured directly.
      */
-    private void handleSync(byte[] data, int len) {
+    private synchronized void handleSync(byte[] data, int len) {
+        if (stopping) return;
         long ntp = readLong(data, 8);
         long rtpNow = readInt(data, 16);
         long senderUs = ntpToMicros(ntp);
         AvSync.onAudioSync(rtpNow, senderUs);
 
-        syncCount++;
-        if (syncCount <= 3 || syncCount % 60 == 0) {
-            Log.i(TAG, "Sync #" + syncCount + ": rtp=" + rtpNow + ", senderNtp=" + senderUs
-                    + "us, len=" + len);
-        }
     }
 
     /** Converts an NTP timestamp onto the same origin the mirroring headers use. */

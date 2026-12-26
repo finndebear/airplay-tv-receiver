@@ -10,7 +10,7 @@ import android.util.Log;
  *
  * <ul>
  *   <li>every mirroring frame header carries the sender's NTP time directly;
- *   <li>every audio RTP packet carries a 44100&nbsp;Hz timestamp, and the RAOP sync packets on the
+ *   <li>every audio RTP packet carries a timestamp at the negotiated sample rate, and the RAOP sync packets on the
  *       control channel say which NTP time a given RTP timestamp corresponds to.
  * </ul>
  *
@@ -54,7 +54,6 @@ public final class AvSync {
     /** Local nanoTime to sender NTP microseconds, from the audio output timestamp. */
     private static volatile Anchor sAudioClock;
 
-    private static long sLastLogNs;
     private static long sLastWarnNs;
 
     private AvSync() {
@@ -121,11 +120,6 @@ public final class AvSync {
             return NO_TIME;
         }
 
-        long due = clock.x + skewUs * 1000L + adjustmentNs;
-        if (now - sLastLogNs > LOG_INTERVAL_NS) {
-            sLastLogNs = now;
-            Log.i(TAG, "Holding video " + ((due - now) / 1_000_000L) + "ms to match audio");
-        }
-        return due;
+        return clock.x + skewUs * 1000L + adjustmentNs;
     }
 }

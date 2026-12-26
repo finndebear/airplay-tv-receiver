@@ -26,7 +26,7 @@ import javax.crypto.spec.SecretKeySpec;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.net.URL;
+import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.*;
 import java.util.Arrays;
@@ -62,9 +62,11 @@ class Pairing {
         }
     }
 
+    private static byte[] cachedInfo;
     private static String receiverName = "AirPlay Receiver";
 
     static synchronized void initialize(java.io.File directory, String name) throws Exception {
+        if (serverKeyPair == null || !name.equals(receiverName)) cachedInfo = null;
         receiverName = name;
         if (serverKeyPair != null) return;
         java.io.File identity = new java.io.File(directory, "airplay-identity");
@@ -125,20 +127,23 @@ class Pairing {
         return local;
     }
 
-    /** Builds the identity keypair ahead of time so the cost is not paid mid-handshake. */
-    static void prewarm() {
-        serverKeyPair();
+    /** Prepare the immutable /info document on the receiver lifecycle worker. */
+    static synchronized byte[] serverInfo() throws Exception {
+        if (cachedInfo != null) return cachedInfo;
+        com.dd.plist.NSDictionary info;
+        try (InputStream input = Pairing.class.getResourceAsStream("/info-response.xml")) {
+            info = (com.dd.plist.NSDictionary) PropertyListParser.parse(input);
+        }
+        info.put("name", receiverName);
+        info.put("pi", identityId());
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        BinaryPropertyListWriter.write(bytes, info);
+        cachedInfo = bytes.toByteArray();
+        return cachedInfo;
     }
 
     void info(OutputStream out) throws Exception {
-        URL response = Pairing.class.getResource("/info-response.xml");
-        com.dd.plist.NSDictionary serverInfo;
-        try (InputStream input = response.openStream()) {
-            serverInfo = (com.dd.plist.NSDictionary) PropertyListParser.parse(input);
-        }
-        serverInfo.put("name", receiverName);
-        serverInfo.put("pi", identityId());
-        BinaryPropertyListWriter.write(out, serverInfo);
+        out.write(serverInfo());
     }
 
     void pairSetup(OutputStream out) throws IOException {

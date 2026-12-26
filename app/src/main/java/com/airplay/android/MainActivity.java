@@ -12,17 +12,14 @@ import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
-import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import androidx.appcompat.app.AppCompatActivity;
-import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 
-import com.github.serezhka.jap2lib.AirPlayBonjour;
 
 public class MainActivity extends AppCompatActivity implements SurfaceHolder.Callback {
 
@@ -42,23 +39,29 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
     private TextView statusText;
     private TextView ipText;
     private boolean serverRunning = false;
-    private String pendingApproval;
+    private androidx.appcompat.app.AlertDialog approvalDialog;
+
+    private void showApproval() {
+        Approval pending = Approval.current();
+        if (!AirPlayService.visible || pending == null || approvalDialog != null) return;
+        String id = pending.identity;
+        approvalDialog = new androidx.appcompat.app.AlertDialog.Builder(this).setTitle(R.string.allow_sender)
+                .setMessage(getString(R.string.approve_details, pending.address, id.substring(0, Math.min(12, id.length()))))
+                .setNegativeButton(R.string.deny, (dialog, which) -> Approval.consume(pending))
+                .setPositiveButton(R.string.allow, (dialog, which) -> {
+                    if (!Approval.consume(pending)) return;
+                    android.content.SharedPreferences prefs = ReceiverSettings.prefs(this);
+                    java.util.Set<String> trusted = new java.util.HashSet<>(prefs.getStringSet("trusted", java.util.Collections.emptySet()));
+                    trusted.add(id);
+                    prefs.edit().putStringSet("trusted", trusted).apply();
+                }).setOnDismissListener(dialog -> approvalDialog = null).show();
+        androidx.appcompat.app.AlertDialog prompt = approvalDialog;
+        mainHandler.postDelayed(prompt::dismiss, Math.max(0, pending.expires - android.os.SystemClock.elapsedRealtime()));
+    }
+
     private final android.content.BroadcastReceiver stateReceiver = new android.content.BroadcastReceiver() {
         @Override public void onReceive(android.content.Context context, Intent intent) {
-            String identity = intent.getStringExtra("identity");
-            if (identity != null && pendingApproval == null) {
-                pendingApproval = identity;
-                new androidx.appcompat.app.AlertDialog.Builder(MainActivity.this).setTitle("Allow sender?")
-                        .setOnCancelListener(dialog -> pendingApproval = null)
-                        .setMessage(intent.getStringExtra("address") + "\nIdentity: " + identity.substring(0, 12)
-                                + "\nAfter allowing, reconnect from the sender.")
-                        .setNegativeButton("Deny", (dialog, which) -> pendingApproval = null)
-                        .setPositiveButton("Allow", (dialog, which) -> {
-                            android.content.SharedPreferences preferences = getSharedPreferences("receiver", MODE_PRIVATE);
-                            java.util.Set<String> trusted = new java.util.HashSet<>(preferences.getStringSet("trusted", java.util.Collections.emptySet()));
-                            trusted.add(identity); preferences.edit().putStringSet("trusted", trusted).apply(); pendingApproval = null;
-                        }).show();
-            }
+            showApproval();
             if (videoWidth == 0 && intent.hasExtra("state")) statusText.setText(intent.getStringExtra("state"));
             displayIpAddress();
         }
@@ -72,7 +75,7 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
     private final Runnable serviceGuard = new Runnable() {
         @Override
         public void run() {
-            if (!AirPlayService.userStopped && !AirPlayService.isRunning()) {
+            if (!ReceiverSettings.stopped(MainActivity.this) && ReceiverSettings.canReceive(MainActivity.this) && !AirPlayService.isRunning()) {
                 Log.w(TAG, "Receiver died on its own, restarting the service");
                 startServer();
             }
@@ -93,9 +96,7 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN
-                | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+        TvWindow.apply(this);
         setContentView(R.layout.activity_main);
 
         root = findViewById(R.id.root);
@@ -113,9 +114,10 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
         // Keep the letterbox up to date when the window itself changes size
         root.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> applyVideoAspectRatio());
 
-        VideoHolder.setVideoSizeListener((width, height) -> runOnUiThread(() -> {
+        sizeListener = (width, height) -> runOnUiThread(() -> {
+            if (isDestroyed()) return;
             if (width == 0 || height == 0) {
-                // Session torn down: back to the wallpaper and the controls
+                // Session torn down: show the controls
                 showIdleUi();
                 return;
             }
@@ -123,25 +125,21 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
             videoWidth = width;
             videoHeight = height;
             applyVideoAspectRatio();
-            statusText.setText(getString(R.string.status_connected) + " · " + width + "x" + height);
+            statusText.setText(getString(R.string.connected_size, width, height));
             if (firstFrame) {
                 // A mirroring session just began: give the whole screen to the video
                 background.setVisibility(View.GONE);
 
                 scheduleHideControls(0);
             }
-        }));
+        });
+        VideoHolder.setVideoSizeListener(sizeListener);
 
         btnToggle.setOnClickListener(v -> toggleServer());
         findViewById(R.id.btn_settings).setOnClickListener(v -> showSettings());
         AvSync.setAdjustmentMs(getSharedPreferences("receiver", MODE_PRIVATE).getInt("delay", 0));
         VideoHolder.setLowLatencyMode(getSharedPreferences("receiver", MODE_PRIVATE).getBoolean("low_latency", true));
         btnOverlay.setOnClickListener(v -> requestOverlayPermission());
-
-        // POST_NOTIFICATIONS is deliberately not requested: the system dialog covers the
-        // activity on TV, onStop then stops the service and the receiver goes offline until
-        // the dialog is answered. The foreground service runs fine without it - only the
-        // status notification stays hidden.
 
         ContextCompat.registerReceiver(this, stateReceiver,
                 new android.content.IntentFilter(AirPlayService.ACTION_STATE), ContextCompat.RECEIVER_NOT_EXPORTED);
@@ -154,9 +152,15 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
     @Override
     protected void onStart() {
         super.onStart();
-        if (!AirPlayService.userStopped) {
+        AirPlayService.visible = true;
+        if (!ReceiverSettings.canReceive(this)) {
+            statusText.setText(R.string.need_lan);
+            if (!ReceiverSettings.prefs(this).getBoolean("asked_lan", false)) requestLan();
+            return;
+        }
+        if (!ReceiverSettings.stopped(this)) {
             // Ensure the service is running and re-announce on the active LAN interface
-            AirPlayService.refresh(this);
+            AirPlayService.start(this);
             markServerRunningUi();
         } else {
             serverRunning = AirPlayService.isRunning();
@@ -170,6 +174,7 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
     @Override
     protected void onResume() {
         super.onResume();
+        showApproval();
         updateOverlayButton();
         mainHandler.removeCallbacks(serviceGuard);
         mainHandler.postDelayed(serviceGuard, SERVICE_GUARD_PERIOD_MS);
@@ -181,18 +186,30 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
         mainHandler.removeCallbacks(serviceGuard);
     }
 
+    @Override protected void onStop() {
+        AirPlayService.visible = false;
+        super.onStop();
+    }
+
+    private void requestLan() {
+        ReceiverSettings.prefs(this).edit().putBoolean("asked_lan", true).apply();
+        requestPermissions(new String[]{"android.permission.ACCESS_LOCAL_NETWORK"}, 71);
+    }
+
+    @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] grants) {
+        super.onRequestPermissionsResult(code, permissions, grants);
+        if (code == 71 && ReceiverSettings.canReceive(this) && !ReceiverSettings.stopped(this)) startServer();
+    }
+
     private void displayIpAddress() {
         String name = AirPlayService.resolveServiceName(this);
         try {
-            String ip = getLocalIpAddress();
-            ipText.setText(name + "  ·  " + (ip != null ? ip : "no network"));
+            if (!ReceiverSettings.canReceive(this)) { ipText.setText(name); return; }
+            String ip = ReceiverManager.lan(this).getHostAddress();
+            ipText.setText(getString(R.string.receiver_ip, name, ip));
         } catch (Exception e) {
             ipText.setText(name);
         }
-    }
-
-    private String getLocalIpAddress() {
-        return com.github.serezhka.jap2lib.AirPlayBonjour.localAddress();
     }
 
     /**
@@ -282,50 +299,94 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
     }
 
     private void showSettings() {
-        android.content.SharedPreferences preferences = getSharedPreferences("receiver", MODE_PRIVATE);
+        android.content.SharedPreferences preferences = ReceiverSettings.prefs(this);
         android.widget.LinearLayout form = new android.widget.LinearLayout(this);
         form.setOrientation(android.widget.LinearLayout.VERTICAL);
         form.setPadding(32, 16, 32, 16);
         android.widget.EditText name = new android.widget.EditText(this);
-        name.setHint("Receiver name"); name.setSingleLine();
+        name.setHint(R.string.name_hint); name.setSingleLine();
         name.setText(preferences.getString("name", AirPlayService.resolveServiceName(this)));
         android.widget.EditText delay = new android.widget.EditText(this);
-        delay.setHint("Video offset in audio/video sync mode (-500 to 500 ms)");
+        delay.setHint(R.string.delay_hint);
         delay.setInputType(android.text.InputType.TYPE_CLASS_NUMBER | android.text.InputType.TYPE_NUMBER_FLAG_SIGNED);
         delay.setText(String.valueOf(preferences.getInt("delay", 0)));
         android.widget.CheckBox approval = new android.widget.CheckBox(this);
-        approval.setText("Approve unfamiliar AirPlay senders on this TV");
+        approval.setText(R.string.approval_hint);
         approval.setChecked(preferences.getBoolean("approval", false));
         android.widget.CheckBox lowLatency = new android.widget.CheckBox(this);
-        lowLatency.setText("Minimum delay for screen control (disable for movie lip-sync)");
+        lowLatency.setText(R.string.delay_mode);
         lowLatency.setChecked(preferences.getBoolean("low_latency", true));
+        int textColor = name.getCurrentTextColor();
+        lowLatency.setTextColor(textColor);
+        approval.setTextColor(textColor);
         form.addView(name); form.addView(lowLatency); form.addView(delay); form.addView(approval);
-        new androidx.appcompat.app.AlertDialog.Builder(this).setTitle("Receiver settings")
-                .setView(form).setNegativeButton("Cancel", null)
-                .setNeutralButton("Diagnostics", (d, w) -> {
+        android.widget.CheckBox boot = new android.widget.CheckBox(this);
+        boot.setText(R.string.start_boot);
+        boot.setTextColor(textColor);
+        boot.setChecked(preferences.getBoolean("boot", true));
+        form.addView(boot);
+        Button devices = new Button(this);
+        devices.setText(R.string.trusted_devices);
+        devices.setOnClickListener(v -> {
+            String[] ids = preferences.getStringSet("trusted", java.util.Collections.emptySet()).toArray(new String[0]);
+            new androidx.appcompat.app.AlertDialog.Builder(this).setTitle(R.string.forget_device)
+                    .setItems(ids, (dialog, i) -> {
+                        java.util.Set<String> keep = new java.util.HashSet<>(preferences.getStringSet("trusted", java.util.Collections.emptySet()));
+                        keep.remove(ids[i]);
+                        preferences.edit().putStringSet("trusted", keep).apply();
+                    }).setNegativeButton(R.string.cancel, null).show();
+        });
+        form.addView(devices);
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            Button notify = new Button(this);
+            notify.setText(R.string.notifications);
+            notify.setOnClickListener(v -> requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 72));
+            form.addView(notify);
+        }
+        if (AirPlayService.readiness != null && AirPlayService.readiness.contains(getString(R.string.identity_error))) {
+            Button reset = new Button(this);
+            reset.setText(R.string.reset_identity);
+            reset.setOnClickListener(v -> new androidx.appcompat.app.AlertDialog.Builder(this)
+                    .setMessage(R.string.confirm_identity)
+                    .setNegativeButton(R.string.cancel, null)
+                    .setPositiveButton(R.string.reset_identity, (dialog, which) -> {
+                        java.io.File file = new java.io.File(getFilesDir(), "airplay-identity");
+                        if (!file.exists() || file.renameTo(new java.io.File(getFilesDir(), "airplay-identity.invalid"))) {
+                            preferences.edit().remove("trusted").apply();
+                            AirPlayService.start(this);
+                        }
+                    }).show());
+            form.addView(reset);
+        }
+        android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+        scroll.addView(form);
+        new androidx.appcompat.app.AlertDialog.Builder(this).setTitle(R.string.receiver_settings)
+                .setView(scroll).setNegativeButton(R.string.cancel, null)
+                .setNeutralButton(R.string.diagnostics, (d, w) -> {
                     String details = VideoHolder.diagnostics();
-                    new androidx.appcompat.app.AlertDialog.Builder(this).setTitle("Receiver diagnostics")
-                            .setMessage(details).setPositiveButton("Close", null)
-                            .setNeutralButton("Copy", (dialog, which) -> {
+                    new androidx.appcompat.app.AlertDialog.Builder(this).setTitle(R.string.receiver_diagnostics)
+                            .setNegativeButton(R.string.reset_stats, (dialog, which) -> VideoHolder.resetMeasurements())
+                            .setMessage(details).setPositiveButton(R.string.close, null)
+                            .setNeutralButton(R.string.copy, (dialog, which) -> {
                                 android.content.ClipboardManager clipboard = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-                                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Receiver diagnostics", details));
+                                clipboard.setPrimaryClip(android.content.ClipData.newPlainText(getString(R.string.receiver_diagnostics), details));
                             }).show();
-                }).setPositiveButton("Save", (dialog, which) -> {
-                    int milliseconds;
-                    try { milliseconds = Integer.parseInt(delay.getText().toString()); }
-                    catch (NumberFormatException invalid) { milliseconds = 0; }
-                    milliseconds = Math.max(-500, Math.min(500, milliseconds));
-                    boolean rename = !name.getText().toString().trim().equals(AirPlayService.resolveServiceName(this));
-                    preferences.edit().putBoolean("low_latency", lowLatency.isChecked()).putBoolean("approval", approval.isChecked()).putString("name", name.getText().toString().trim()).putInt("delay", milliseconds).apply();
+                }).setPositiveButton(R.string.save, (dialog, which) -> {
+                    int milliseconds = ReceiverSettings.delay(delay.getText().toString());
+                    String label = ReceiverSettings.name(name.getText().toString());
+                    boolean rename = !label.equals(AirPlayService.resolveServiceName(this));
+                    preferences.edit().putBoolean("low_latency", lowLatency.isChecked())
+                            .putBoolean("approval", approval.isChecked()).putBoolean("boot", boot.isChecked())
+                            .putString("name", label).putInt("delay", milliseconds).apply();
                     AvSync.setAdjustmentMs(milliseconds);
                     VideoHolder.setLowLatencyMode(lowLatency.isChecked());
-                    if (rename) { stopServer(); startServer(); }
+                    if (rename && serverRunning) AirPlayService.start(this);
                 }).show();
     }
 
     private void toggleServer() {
         if (!serverRunning) {
-            AirPlayService.userStopped = false;
             startServer();
         } else {
             stopServer();
@@ -333,7 +394,8 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
     }
 
     private void startServer() {
-        AirPlayService.userStopped = false;
+        ReceiverSettings.prefs(this).edit().putBoolean("stopped", false).apply();
+        if (!ReceiverSettings.canReceive(this)) { requestLan(); return; }
         AirPlayService.start(this);
         markServerRunningUi();
     }
@@ -341,9 +403,11 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
     private void markServerRunningUi() {
         serverRunning = true;
         btnToggle.setText(R.string.btn_stop);
-        statusText.setText("Starting…");
+        statusText.setText(AirPlayService.readiness == null ? getString(R.string.starting) : AirPlayService.readiness);
         displayIpAddress();
     }
+
+    private VideoHolder.VideoSizeListener sizeListener;
 
     private void stopServer() {
         AirPlayService.requestStop(this);
@@ -374,21 +438,16 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
         Log.i(TAG, "Surface destroyed");
-        VideoHolder.releaseSurface();
-        // Nothing can reach the screen any more, so put it back in its idle state right here.
-        // The release above forgets the session's geometry without a word, and a teardown that
-        // arrives later finds nothing left to clear and says nothing either. Without this the
-        // screen kept the last session's shape - wallpaper hidden, the surface left where the
-        // video was - and coming back to it from standby or the launcher showed an empty surface
-        // instead of the wallpaper, until the receiver was stopped and started by hand.
+        VideoHolder.releaseSurface(holder.getSurface());
         showIdleUi();
     }
 
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        if (approvalDialog != null) approvalDialog.dismiss();
         unregisterReceiver(stateReceiver);
-        VideoHolder.setVideoSizeListener(null);
+        VideoHolder.clearVideoSizeListener(sizeListener);
         controls.removeCallbacks(hideControls);
         mainHandler.removeCallbacks(serviceGuard);
     }

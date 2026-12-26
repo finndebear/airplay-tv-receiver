@@ -1,120 +1,64 @@
-# AirPlay & DLNA Receiver for Android TV / Google TV
+# AirPlay & DLNA Receiver for Android TV
 
-> **100% Free, Open-Source & Ad-Free AirPlay + DLNA/UPnP Cast Receiver for Android TV**
-> *Forked and customized for clean, true borderless full-screen mirroring with pitch-black margins.*
+A local receiver for Android TV, Google TV and Fire TV, Android 8.0 or later. Each device displays **one session**. A paused DLNA player keeps the screen until playback ends. Other senders receive a busy response.
 
----
+| Feature | Behavior |
+| --- | --- |
+| Discovery | Bonjour `_airplay._tcp:7000` and `_raop._tcp:5000`. The control channel negotiates an available video port if 7000 is occupied. DLNA uses SSDP and UPnP. |
+| AirPlay video | H.264 via MediaCodec and SurfaceView, up to 1920 × 1080 at 60 fps. Hardware decoding is preferred. The sender selects the actual rate. Fullscreen with black #000000 letterboxing. |
+| AirPlay audio | AAC-ELD over UDP, 480 samples per packet. Stereo at 44.1 or 48 kHz, mono at 16, 24, 44.1 or 48 kHz. MediaCodec decodes to 16-bit PCM for AudioTrack. |
+| Interactive mode | Minimum delay is on by default. Video never waits for the audio clock. Sound can follow the image on TVs with a slow output path. |
+| Movie mode | Disable Minimum delay to schedule video against the measured AudioTrack clock. Fine-tune the offset by ±500 ms. |
+| DLNA | libVLC plays direct HTTP(S) sources on private IPv4 LAN addresses. Hostnames, credentials, public addresses and local file URLs are rejected. The initial address check does not sandbox redirects or nested playlists. Use trusted sources. Control points should poll for state. GENA subscriptions are unsupported. |
+| Remote | AirPlay controls hide during mirroring. For DLNA, OK toggles playback, left/right seek 30 seconds, up/down adjust volume and Back ends playback. |
 
-## English
+[OpenDisplay](https://github.com/alexqem/OpenDisplay) can adjust desktop scaling and HiDPI on Mac. This receiver advertises 1080p60. Higher desktop resolutions do not imply native 1440p/4K transport. ScreenMultiCodec/HEVC is unsupported.
 
-### Overview
-A clean, lightweight, open-source Apple AirPlay screen mirroring receiver built specifically for Android TV, Google TV, and TV boxes. Unlike commercial alternatives (e.g. AirScreen, CastReceiver) that suffer from subscription paywalls, timeouts, and regional ad-blocking interruptions, this receiver runs **100% locally on your LAN without internet access, tracking, or ads**.
+## Setup
 
-### Key Features
-- **AirPlay Mirroring**: Full-screen mirroring from Mac, iPhone, and iPad. Zero decorative borders, moulding frames, or background wallpaper leakage. Letterboxing margins are rendered in pitch-black (`#000000`), perfectly matching OLED/LED TV bezels.
-- **DLNA / UPnP Media Cast (new in 1.2)**: Built-in MediaRenderer — cast any video/music/photo from Android players (KMPlayer, VLC, BubbleUPnP, nPlayer, etc.) straight to the TV. Powered by libVLC, so **AVI/XviD/DivX, MKV and other formats the stock cast receiver chokes on play fine**.
-- **Hardware-Accelerated AirPlay Decoding**: Video stream (H.264) decoded natively via Android `MediaCodec` direct to `SurfaceView`.
-- **Synchronized Audio**: Hardware-accelerated AAC-ELD audio decryption and low-latency playback via `AudioTrack`.
-- **Zero Configuration**: AirPlay via mDNS (`_airplay._tcp:7000` / `_raop._tcp:5000`), DLNA via SSDP/UPnP. Instantly discoverable in macOS Control Center, iOS Screen Mirroring and any DLNA control point on the network.
-- **TV Remote Friendly**: Supports standard Android TV remote D-Pad controls: OK pauses, ←/→ seek ±30s, ↑/↓ volume, long-OK/menu opens app info. Controls auto-hide during playback.
-- **Companion to [OpenDisplay](https://github.com/alexqem/OpenDisplay)**: Pairs with OpenDisplay on Apple Silicon Mac for desktop resolution and HiDPI controls. The receiver currently negotiates up to 1080p60 H.264.
+Install the signed APK with `adb -s <device> install -r <apk>`. Open the app and grant local network access on Android 17. Connect the sender and receiver to the same LAN with multicast enabled. Select the receiver in Screen Mirroring or a DLNA player. A foreground service maintains discovery in the background. Enable notifications to open the player from an alert when automatic launch is unavailable. Drawing over other apps is optional. Settings includes startup after boot and a persistent manual Stop option.
 
-### Installation
-Download the pre-built `airplay-tv-receiver.apk` from [Releases](https://github.com/alexqem/airplay-tv-receiver/releases) and install via ADB:
-```bash
-adb install -r airplay-tv-receiver.apk
-```
-Or transfer to your TV via flash drive / file manager and open it.
+Optional sender approval is off by default. For AirPlay the app remembers the verified sender identity. For DLNA it remembers only the sender IP, which can be reassigned. Approval is separate from AirPlay PIN/SRP. Reconnect after approval. Revoke entries under Trusted devices. If the receiver identity is unreadable, reset it explicitly in Settings and pair again.
 
----
+## По-русски
 
-## Русский
+Приёмник показывает одну сессию AirPlay или DLNA. Подключите телевизор и Mac, iPhone или iPad к одной локальной сети. На Android 17 разрешите доступ к локальной сети. Откройте ресивер и выберите его в «Повторе экрана». Картинка сохраняет пропорции, поля полностью чёрные, меню скрывается автоматически.
 
-### Описание
-Быстрый, полностью бесплатный и открытый AirPlay-ресивер для Android TV и Google TV. В отличие от коммерческих приложений (AirScreen, CastReceiver и др.), которые прерывают просмотр рекламой, блокируются из-за сетевых ограничений или требуют платную подписку (VIP), этот ресивер работает **исключительно внутри домашней локальной сети без интернета, рекламы и ограничений по времени**.
+Для работы с курсором оставьте включённой минимальную задержку. Видео H.264 до 1080p60 сразу поступает на экран, звук AAC-ELD может отставать. Для фильмов выключите этот режим и при необходимости отрегулируйте синхронизацию. Выбор HiDPI на Mac меняет рабочий стол. Поток остаётся в пределах 1080p.
 
-### Основные возможности
-- **AirPlay-зеркалирование**: Полноэкранный повтор экрана с Mac, iPhone и iPad. Убраны все декоративные рамки, градиенты и фоновые обои. Поля при несовпадении пропорций (letterbox) — идеально черные (`#000000`), без засветов при просмотре фильмов.
-- **DLNA / UPnP приёмник (новое в 1.2)**: Встроенный MediaRenderer — кастуйте любое видео/музыку/фото с Android-планшетов и телефонов (KMPlayer, VLC, BubbleUPnP, nPlayer и др.) прямо на ТВ. Движок libVLC «переваривает» **AVI/XviD/DivX, MKV и другие форматы, которые встроенный Chromecast-приёмник не берёт** (в нём будет только звук).
-- **Аппаратное ускорение AirPlay (H.264)**: Поток видео декодируется нативным чипом телевизора через `MediaCodec` на `SurfaceView` с минимальным нагревом и нагрузкой на CPU.
-- **Синхронный звук**: Декодирование аудиопотока AAC-ELD без рассинхрона через `AudioTrack`.
-- **Мгновенное обнаружение**: AirPlay анонсируется по Bonjour mDNS (`_airplay._tcp:7000`, `_raop._tcp:5000`), DLNA — по SSDP/UPnP. Появляется в меню «Повтор экрана» на Mac/iOS и в списке устройств любого DLNA-плеера.
-- **Управление пультом**: Полноценная поддержка пульта Android TV (D-Pad): ОК — пауза, ←/→ — перемотка ±30с, ↑/↓ — громкость, долгое ОК/меню — «О приложении». Интерфейс автоматически скрывается при начале трансляции.
-- **Совместимость с [OpenDisplay](https://github.com/alexqem/OpenDisplay)**: Позволяет управлять разрешением рабочего стола и HiDPI с Mac. Ресивер принимает H.264 с разрешением до 1080p60.
+Полная версия поддерживает DLNA по HTTP(S) с локальных частных IPv4-адресов. Версия AirPlay-only не включает DLNA и libVLC. В настройках можно изменить имя, выбрать запуск при включении телевизора, разрешить уведомления и отозвать доверие к устройствам. После ручной остановки включите приём кнопкой запуска.
 
-### Установка
-Скачайте готовый `airplay-tv-receiver.apk` со страницы [Releases](https://github.com/alexqem/airplay-tv-receiver/releases) и установите через ADB:
-```bash
-adb install -r airplay-tv-receiver.apk
-```
-Либо установите APK с флешки через любой файловый менеджер на ТВ.
+## Release builds
 
----
-
-### Keywords / Ключевые слова
-`airplay`, `dlna`, `upnp`, `chromecast-alternative`, `android-tv`, `google-tv`, `screen-mirroring`, `airplay-receiver`, `dlna-renderer`, `avi-xvid`, `libvlc`, `media-codec`, `h264`, `opendisplay`, `ad-free`, `open-source`, `аирплей`, `длна`, `трансляция-экрана`, `повтор-экрана`, `андроид-тв`, `каст-avi`.
-
-### License
-GPL-3.0 License. Based on [GodMingFeng/airplay-android](https://github.com/GodMingFeng/airplay-android) & [serezhka/java-airplay-lib](https://github.com/serezhka/java-airplay-lib).
-
-
-### Building a release
-
-Use JDK 21, Android SDK Platform 37, Build Tools 37.0.0 and NDK 30.0.16248370. The checked-in wrapper runs Gradle 9.9.4 (AGP 9.5.3). Then run:
+Use JDK 21, Android SDK Platform 37.0, Build Tools 37.0.0 and NDK 30.0.16248370. The wrapper runs Gradle 9.9.4 and AGP 9.5.3. Copy `keystore.properties.example` to the ignored `keystore.properties` and configure the release keystore privately. Keep a backup for future updates. Without a local signing configuration Gradle produces an unsigned APK.
 
 ```sh
-./gradlew testDebugUnitTest lintRelease assembleRelease
-python3 scripts/verify-release.py
+./gradlew testDebugUnitTest lintRelease assembleRelease receiverDependencies
+python3 scripts/verify-release.py --dexdump "$ANDROID_HOME/build-tools/37.0.0/dexdump"
+python3 scripts/check-dependencies.py app/build/outputs/apk/release/app-release.apk --osv
 ```
 
-Release builds use R8, resource shrinking and a warning-level SLF4J backend. Android verbose,
-debug and info calls are removed by R8; warnings and errors remain available. Netty
-uses warning-level logging. Required classpath crypto tables and third-party license
-notices are preserved. No wallpaper or duplicate asset tables are packaged.
+For unsigned builds pass the path ending in `app-release-unsigned.apk` to both scripts. The second script writes a CycloneDX inventory under `app/build/reports`. The optional OSV check sends public Maven coordinates only.
 
-DLNA playback includes libVLC's required native codecs for ARMv7 and ARM64, so the
-combined APK is larger than the AirPlay-only build. Release builds silence libVLC's
-native diagnostic output and disable automatic network metadata fetching.
+| Build property | Release package | Verification option |
+| --- | --- | --- |
+| Default | ARMv7 and ARM64, including libVLC | none |
+| `-PreceiverAbi=armeabi-v7a` | 32-bit ARM with DLNA | `--abi armeabi-v7a` |
+| `-PreceiverAbi=arm64-v8a` | 64-bit ARM with DLNA | `--abi arm64-v8a` |
+| `-PairplayOnly=true` | AirPlay only, no native libraries | `--airplay-only` |
 
-The foreground service advertises both protocols while the UI is in the background,
-starts after boot, and refreshes discovery after standby or a network change. Grant
-the optional overlay permission to open playback automatically; otherwise use the
-playback notification. Only one AirPlay or DLNA session owns playback at a time;
-another sender receives a busy response until the active session is released.
+Each build writes to the same release output directory. Copy the APK and matching R8 mapping before building a different variant. Use `adb -s <device> shell getprop ro.product.cpu.abilist` to check the Android userspace ABI. The x86_64 build is for emulator tests. Releases use resource shrinking, R8 and an ART baseline profile. Android verbose, debug and info calls are stripped. Warning and error diagnostics remain.
 
-Copy `keystore.properties.example` to `keystore.properties` and configure your release
-keystore. Without signing configuration Gradle produces an unsigned release APK;
-it never falls back to a debug certificate. Keep the keystore and its credentials
-private and backed up: future updates require the same signing identity.
-
-Select Settings in the TV controls to change the receiver name, adjust video
-synchronization by -500 to +500 ms, or enable approval of unfamiliar senders.
-Approval uses the verified sender identity and is disabled by default. It is not an
-AirPlay PIN/SRP implementation. Reconnect after approving a sender.
-
-Video remains H.264 decoded to a SurfaceView. The picture retains its aspect ratio
-with a black background. AAC-ELD is decoded through MediaCodec and played through
-AudioTrack using the negotiated rate and channel count. Unimplemented codecs are
-rejected instead of treating compressed data as PCM. Desktop resolution must not
-be mistaken for encoded video resolution. The receiver advertises 1080p and does not implement the
-ScreenMultiCodec/HEVC path needed for higher resolution AirPlay streams on current
-Apple clients. Native 1440p/4K transport is therefore not claimed for this build.
-
-Minimum delay mode is enabled by default for cursor and desktop interaction. It renders
-video without waiting for the TV audio output path and limits the pending video queue
-to forty access units with an 8 MiB byte budget. TCP backpressure preserves H.264
-reference pictures during bursts rather than freezing until a future keyframe. For movies, disable Minimum delay in Settings to synchronize
-video presentation to the measured AudioTrack clock. Changing this mode does not
-restart the server or discard queued reference pictures.
-
-On Amazon Fire TV with an OMX MediaTek decoder, the release enables the vendor
-low-latency decoder path and retries a standard configuration if it is rejected.
-Other devices retain the standard configuration. The advertised 1080p60 mode is a
-maximum: macOS can adapt the actual transmission rate. The AirPlay display
-`refreshRate` field is a frame period in seconds (`1/60`), not a frequency in Hz.
-
-Read in-memory decoder/queue timing without enabling verbose logs:
+## Diagnostics
 
 ```sh
 adb -s <device> shell dumpsys activity service com.airplay.android/.AirPlayService
 ```
+
+The receive-to-decode percentiles cover the receiver queue and codec through the output callback. The relative drift compares elapsed sender timestamps with elapsed decoder time, including clock drift. Compare stable motion intervals after startup. For actual input-to-screen delay, capture the source and panel together with a high-speed camera. AudioTrack timing excludes downstream TV processing.
+
+The H.264 queue is limited to 40 access units and 8 MiB. Backpressure preserves reference pictures. The audio ring starts at 200 ms on typical devices and can grow to 240 ms on starvation. A small rate adjustment compensates for slow clock differences. None of these audio settings delay the video in Minimum delay mode.
+
+## License
+
+GPL-3.0. See [Third-party notices and source history](THIRD_PARTY_NOTICES.md).
