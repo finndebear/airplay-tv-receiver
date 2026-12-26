@@ -1,7 +1,5 @@
 # AirPlay Receiver for Android TV
 
-Development happens on [`develop`](https://github.com/stpork/airplay-tv-receiver/tree/develop) in the stpork fork. Releases come from [`main`](https://github.com/stpork/airplay-tv-receiver/tree/main) after acceptance. See [AGENTS.md](AGENTS.md) for clone setup, upstream integration, checks and release rules.
-
 A local receiver for Android TV, Google TV and Fire TV, Android 8.0 or later. Each device displays **one session**. Other senders receive a busy response until the active AirPlay connection ends.
 
 | Feature | Behavior |
@@ -17,7 +15,7 @@ A local receiver for Android TV, Google TV and Fire TV, Android 8.0 or later. Ea
 
 ## Setup
 
-Install the signed APK with `adb -s <device> install -r <apk>`. Open the app and grant local network access on Android 17. Connect the sender and receiver to the same LAN with multicast enabled. Select the receiver in Screen Mirroring. A foreground service maintains discovery in the background. Enable notifications to open the player from an alert when automatic launch is unavailable. Drawing over other apps is optional. Settings includes startup after boot and a persistent manual Stop option.
+Install the [signed APK](#release-builds) with `adb -s "$serial" install -r "$apk"` after setting `serial` to the chosen ADB device and `apk` to the file path. Open the app and grant local network access on Android 17. Connect the sender and receiver to the same LAN with multicast enabled. Select the receiver in Screen Mirroring. A foreground service maintains discovery in the background. Enable notifications to open the player from an alert when automatic launch is unavailable. Drawing over other apps is optional. Settings lets you enable startup after boot. A manual stop persists across restarts.
 
 Optional sender approval is off by default. The app remembers the verified sender identity. Approval is separate from AirPlay PIN/SRP. Reconnect after approval. Revoke entries under Trusted devices. If the receiver identity is unreadable, reset it explicitly in Settings and pair again.
 
@@ -31,24 +29,44 @@ Optional sender approval is off by default. The app remembers the verified sende
 
 Один APK подходит для всех поддерживаемых архитектур. В настройках можно изменить имя, выбрать запуск при включении телевизора, разрешить уведомления и отозвать доверие к устройствам. После ручной остановки включите приём кнопкой запуска.
 
-## Release builds
+## Development
 
-Use JDK 21, Android SDK Platform 37.0 and Build Tools 37.0.0. The wrapper runs Gradle 9.9.4 and AGP 9.5.3. Copy `keystore.properties.example` to the ignored `keystore.properties` and configure the release keystore privately. Keep a backup for future updates. Without a local signing configuration Gradle produces an unsigned APK.
+Clone the [stpork fork](https://github.com/stpork/airplay-tv-receiver). Read [AGENTS.md](AGENTS.md) for the first checkout, source map, upstream integration, TV tests and acceptance. Work goes to `origin/develop`. Releases come from `origin/main` after acceptance.
 
 ```sh
-./gradlew testDebugUnitTest lintRelease assembleRelease receiverDependencies
-python3 scripts/verify-release.py --dexdump "$ANDROID_HOME/build-tools/37.0.0/dexdump"
-python3 scripts/check-dependencies.py app/build/outputs/apk/release/app-release.apk --osv
+git clone --branch develop https://github.com/stpork/airplay-tv-receiver.git
+cd airplay-tv-receiver
 ```
 
-For unsigned builds pass the path ending in `app-release-unsigned.apk` to both scripts. The second script writes a CycloneDX inventory under `app/build/reports`. The optional OSV check sends public Maven coordinates only.
+## Release builds
 
-The build produces a single portable AirPlay APK for all supported Android architectures. Release checks reject native libraries, extra assets and verbose Android logging. R8 shrinks code and resources. Keep the matching mapping file and the generated license inventory with your private build artifacts.
+Use JDK 21, Bash, Python 3.9+ and the Gradle wrapper in the checkout. Point `ANDROID_HOME` at the SDK root. Set `JAVA_HOME` to JDK 21 if another Java version is selected. If the SDK packages are missing, install them with the Android command-line tools.
+
+```sh
+sdkmanager --sdk_root="$ANDROID_HOME" 'platforms;android-37.0' 'build-tools;37.0.0' 'platform-tools'
+```
+
+Run the following command at the repository root. A clean clone works without signing credentials.
+
+```sh
+./scripts/check.sh
+```
+
+The script runs unit tests and release lint, assembles one portable APK, checks ZIP alignment, contents, ART profile and logging, and writes a CycloneDX license inventory under `app/build/reports/`. It verifies the signature of signed builds. Add `--osv` for the same dependency lookup as CI. Only public Maven coordinates go to OSV.
+
+| Local setup | File under `app/build/outputs/apk/release/` |
+| --- | --- |
+| Fresh clone | `app-release-unsigned.apk` for inspection and CI |
+| Configured signing | `app-release.apk` for installation |
+
+For a local signed build, copy [keystore.properties.example](keystore.properties.example) to `keystore.properties` and fill it in privately with the existing key. Preserve the key for updates. Keep the matching R8 mapping, APK and inventory with your private build artifacts. For a development install on a dedicated test device, `./gradlew assembleDebug` uses Android debug signing. It cannot update a production-signed install.
 
 ## Diagnostics
 
 ```sh
-adb -s <device> shell dumpsys activity service com.airplay.android/.AirPlayService
+adb devices -l
+# Set serial to the chosen device before running the next command.
+adb -s "${serial:?Choose an ADB serial}" shell dumpsys activity service com.airplay.android/.AirPlayService
 ```
 
 The receive-to-decode percentiles cover the receiver queue and codec through the output callback. The relative drift compares elapsed sender timestamps with elapsed decoder time, including clock drift. Compare stable motion intervals after startup. For actual input-to-screen delay, capture the source and panel together with a high-speed camera. AudioTrack timing excludes downstream TV processing.

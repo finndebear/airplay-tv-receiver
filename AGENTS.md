@@ -1,16 +1,25 @@
-# Working on the Android TV receiver
+# AirPlay Receiver for Android TV
 
-## Start here after cloning
+Read this file first. The checkout contains the build, tests and instructions. No previous chat, private Codex setup, signing keys or TV is required for a normal code change.
 
-This checkout belongs to the **stpork** fork. Work on `develop`. The release branch is `main`.
+## First session
 
-| Remote | Repository | Use |
-| --- | --- | --- |
-| `origin` | https://github.com/stpork/airplay-tv-receiver | Pull and push the fork's branches |
-| `upstream` | https://github.com/alexqem/airplay-tv-receiver | Fetch the original project for integration |
+1. Inspect the checkout before editing. Preserve uncommitted changes and local commits. Use the existing working branch if the user explicitly requested one.
 
-1. Run `git status -sb`, `git remote -v` and `git branch -vv`. Preserve existing work. If a remote points to a different owner, resolve the mismatch before pushing. The repository may use SSH or HTTPS.
-2. A fresh clone only has `origin`. After checking its owner, run the following from the repository root. Add `upstream` only if missing.
+   ```sh
+   git status -sb
+   git remote -v
+   git branch -vv
+   ```
+
+2. Check both fetch and push URLs. HTTPS and SSH are fine. Resolve unexpected owners before changing remotes or pushing.
+
+   | Remote | GitHub repository | Role |
+   | --- | --- | --- |
+   | `origin` | [stpork/airplay-tv-receiver](https://github.com/stpork/airplay-tv-receiver) | Fork. Default branch and development on `develop`. Releases on `main`. |
+   | `upstream` | [alexqem/airplay-tv-receiver](https://github.com/alexqem/airplay-tv-receiver) | Original project. Read from `main`. Never push here. |
+
+3. On a fresh clone of the fork, run these commands from the repository root. They set defaults for this checkout only. Add the original remote only if missing.
 
    ```sh
    git remote get-url upstream >/dev/null 2>&1 || git remote add upstream https://github.com/alexqem/airplay-tv-receiver.git
@@ -20,32 +29,44 @@ This checkout belongs to the **stpork** fork. Work on `develop`. The release bra
    git switch develop
    git branch --set-upstream-to=origin/develop develop
    git merge --ff-only origin/develop
+   git status -sb
    ```
 
-3. If fast-forward fails, inspect the divergence. Preserve local commits and avoid force pushes. Confirm `git status -sb` shows `develop...origin/develop`.
+   Expect `develop...origin/develop`. On an existing checkout, inspect divergence with `git log --left-right --oneline origin/develop...HEAD` before reconciling changes. Avoid hard resets and force pushes.
 
-## Development and acceptance
+## Find the relevant code
 
-- Implement, test and commit on `develop`. When asked to push, use `git push origin develop`. For a PR within the fork, specify `--repo stpork/airplay-tv-receiver` explicitly. GitHub may otherwise target the parent repository.
-- To integrate the original project, fetch `upstream`, review `git log --left-right --oneline develop...upstream/main`, then merge `upstream/main` into `develop`. Resolve conflicts preserving both sets of fixes. Recheck the single-session rule and both AirPlay audio and video.
-- Present the tested commit for acceptance. Passing CI alone does not grant acceptance. Keep `main` unchanged until the owner explicitly accepts the changes. If new commits land, verify which revision was accepted.
-- After acceptance, promote the accepted revision from `develop` to **`origin/main`**. Check the target belongs to stpork. If `main` has moved independently, integrate it in `develop` and retest before promotion. Keep both branches' history connected.
-- Build test APKs on `develop` as needed. Only tag, sign for distribution and publish a release from the accepted commit on `main` when requested. Verify the version code and name in `app/build.gradle` and the commit on `origin/main`. Do not push to `upstream`.
+The application lives in [app/src/main](app/src/main). Java classes below are in `java/com/airplay/android/` unless noted. [Unit tests](app/src/test/java) follow the same packages.
 
-## Build and verification
+| Change | Start here |
+| --- | --- |
+| Fullscreen, remote control, settings | `MainActivity`, `TvWindow`, `VideoGeometry`, `ReceiverSettings`, `res/` |
+| Start, stop, network changes, approval | `BootReceiver`, `AirPlayService`, `ReceiverManager`, `Approval` |
+| Discovery, RTSP and screen ownership | `server/AirPlayServer`, `server/RtspControlServer`, `java/com/github/serezhka/jap2lib/AirPlayBonjour` |
+| H.264 and surface lifecycle | `server/MirroringReceiver`, `VideoHolder`, `VideoDecoderSession`, `AndroidVideoCodec` |
+| AAC-ELD, output buffer and timing | `server/AudioReceiver`, `server/AudioControlServer`, `AudioOutput`, `AudioPlayer`, `AudioReserve`, `AvSync` |
+| Packaging and dependencies | [app/build.gradle](app/build.gradle), [R8 rules](app/proguard-rules.pro), [third-party notices](THIRD_PARTY_NOTICES.md) |
 
-Use the Gradle wrapper, JDK 21 and the SDK versions in [README.md](README.md#release-builds). Set `ANDROID_HOME` or use an ignored `local.properties`. An unsigned build works without release credentials.
+Keep the receiver AirPlay-only. One control connection owns the screen and sound. Preserve Bonjour discovery, black letterboxing, D-pad controls, hardware H.264 on SurfaceView and AAC-ELD through AudioTrack. The advertised maximum is 1080p60. In Minimum delay mode video must never wait for audio. Keep release logging at warning/error level. Keep the optional [startup benchmark](README.md#startup-benchmark) out of production.
+
+## Check the change
+
+Use the [build prerequisites](README.md#release-builds). Run focused tests during edits, then the same checks as CI. The OSV lookup is optional locally.
 
 ```sh
-./gradlew testDebugUnitTest lintRelease assembleRelease receiverDependencies
+./gradlew testDebugUnitTest
+./scripts/check.sh
 git diff --check
 ```
 
-Run the [APK checks](README.md#release-builds). This fork is exclusively an AirPlay receiver. Keep a single portable APK and preserve this scope when merging upstream. CI checks the minified APK on an emulator. For documentation changes, check links and commands in a fresh clone.
+For example, target the single-session tests with `./gradlew testDebugUnitTest --tests '*SessionLifecycleTest'`. The [CI workflow](.github/workflows/android.yml) also runs a separate smoke test on a disposable Android 17 emulator.
 
-## Receiver constraints
+For receiver changes, check busy responses, disconnect, reconnect, HOME and resume. For timing changes use the authorized TV selected by `adb -s`, moving Mac content and continuous sound. Compare early and late [diagnostics](README.md#diagnostics). Report drops, underruns, concealment and queue growth. Separate decoder timing from physical cursor delay. State which checks actually ran.
 
-- One screen can have one owner. A second AirPlay sender must wait for the active session to end. Test busy responses, disconnect, reconnect, HOME and resume.
-- Preserve black fullscreen letterboxing, D-pad navigation, Bonjour discovery, hardware H.264 and AAC-ELD. The advertised maximum is 1080p60. In minimum-delay mode, video must never wait for audio.
-- For timing changes, use an authorized TV selected by `adb -s` and a moving Mac display with continuous sound. Compare early and late intervals in [diagnostics](README.md#diagnostics). Report drops, underruns, audio concealment and queue growth. Decoder timings alone cannot establish physical cursor latency.
-- Keep keys, signing settings, APKs, R8 mappings, reports, traces, device addresses and recordings out of Git. Stage specific files and inspect `git diff --cached`. Keep release logging at warning/error level.
+## Integrate and deliver
+
+- Implement, test and commit on `develop`. Stage specific files and inspect `git diff --cached` and `git diff --cached --check`. Keep credentials, signing files, local Codex state, device addresses, APKs, R8 mappings, reports and captures outside Git.
+- When asked to integrate the original project, fetch `upstream`, review `git log --left-right --oneline develop...upstream/main`, then merge `upstream/main` into `develop`. Preserve the AirPlay-only scope, recheck both audio and video and review the resulting diff.
+- When asked to push, use `git push origin develop`. For a PR within the fork, specify `--repo stpork/airplay-tv-receiver` explicitly. Present the tested commit hash for acceptance.
+- Keep `main` unchanged until the owner accepts a specific revision. CI success alone does not grant acceptance. If `origin/main` has diverged, integrate it in `develop`, retest and confirm the revised commit before promotion. Promote only the accepted revision to `origin/main`.
+- Test builds are allowed on `develop`. Only tag, sign for distribution or publish on request from the accepted commit on `main`. Verify `origin/main`, version code, version name, signing and [license inventory](THIRD_PARTY_NOTICES.md) first.

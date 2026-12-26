@@ -1,33 +1,19 @@
-*.log
-*.zip
-*.tar.gz
+# Local Android, Gradle and editor state
+.gradle/
+.idea/
+.kotlin/
+.vscode/
+.codex/
 *.iml
-*.jar
-target
-build
-logs
-classes
-out
-bin
-.*
-.bin
-.tracker
-!.gitkeep
-!.gitignore
-!.gitattributes
-!gradle/wrapper/gradle-wrapper.jar
-node_modules
-package-lock.json
-!.gitlab-ci.yml
-generated
-generated_tests
-*.bin
-*.tracker
-
-# Machine-specific SDK path
+.DS_Store
 local.properties
+.externalNativeBuild/
+.cxx/
 
-# Signing material: never commit the keystore or its passwords
+# Local credentials and signing material
+.env
+.env.*
+!.env.example
 keystore.properties
 *.jks
 *.keystore
@@ -36,21 +22,32 @@ keystore.properties
 *.pem
 *.key
 
-# Build artifacts
+# Generated outputs
+build/
+out/
+*.class
+*.jar
+!gradle/wrapper/gradle-wrapper.jar
 *.apk
 *.aab
+*.apks
+*.idsig
+*.zip
+*.tar.gz
+__pycache__/
+*.py[cod]
 
-# Local test runs and diagnostic artifacts are not repository content.
+# Device tests, reports and captures
 /validation/
 /reports/
 /recordings/
 /benchmarks/
 /screenshots/
-
-# Keep CI configuration visible.
-!.github/
-!.github/**
-
-# Python release-checker bytecode
-__pycache__/
-*.py[cod]
+/logs/
+*.log
+*.hprof
+*.perfetto-trace
+*.trace
+*.mapping.txt
+mapping.txt
+*.cdx.json
