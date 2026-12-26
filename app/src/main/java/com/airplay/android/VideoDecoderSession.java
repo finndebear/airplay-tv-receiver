@@ -1,16 +1,8 @@
 package com.airplay.android;
 
-import android.media.MediaCodec;
-import android.media.MediaCodecInfo;
-import android.media.MediaCodecList;
-import android.graphics.SurfaceTexture;
-import android.media.MediaFormat;
-import android.os.Build;
-import android.os.Handler;
-import android.os.HandlerThread;
 import android.util.Log;
-import android.util.LongSparseArray;
 import android.view.Surface;
+import androidx.collection.LongSparseArray;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
@@ -22,13 +14,19 @@ final class VideoDecoderSession {
     private final java.util.function.LongSupplier clock;
     private boolean closed;
 
-    VideoDecoderSession(java.util.function.LongSupplier clock) { this.clock = clock; }
+    private final VideoCodec.Factory codecs;
+
+    VideoDecoderSession(java.util.function.LongSupplier clock) {
+        this(clock, AndroidVideoCodec::new);
+    }
+
+    VideoDecoderSession(java.util.function.LongSupplier clock, VideoCodec.Factory codecs) {
+        this.clock = clock;
+        this.codecs = codecs;
+    }
 
     private static final int DEFAULT_WIDTH = 1920;
     private static final int DEFAULT_HEIGHT = 1080;
-    /** Upper bound for one access unit, matching the payload limit of the mirroring receiver. */
-    private static final int MAX_INPUT_SIZE = 2 * 1024 * 1024;
-
     /**
      * Access units held between the receiving thread and the codec. Deep enough to ride out a
      * decoder hiccup; dropping is a last resort because it breaks the H.264 reference chain.
@@ -52,22 +50,7 @@ final class VideoDecoderSession {
      */
     private final Object lifecycleLock = new Object();
     private Surface sSurface;
-    // Keep decoding offscreen across HOME/standby. Frames are released without rendering.
-    private SurfaceTexture parkingTexture;
-    private Surface parkingSurface;
-    private Surface parkingSurface() {
-        if (parkingSurface == null) {
-            parkingTexture = new SurfaceTexture(false);
-            parkingTexture.setDefaultBufferSize(DEFAULT_WIDTH, DEFAULT_HEIGHT);
-            parkingSurface = new Surface(parkingTexture);
-        }
-        return parkingSurface;
-    }
-
-    private MediaCodec sDecoder;
-    private HandlerThread sCodecThread;
-    /** Runs the codec callbacks and the delayed hand-off of frames that are not due yet. */
-    private Handler sCodecHandler;
+    private VideoCodec sDecoder;
     private byte[] sSpsPps;
     private boolean sConfigured;
     /** Set from the codec error callback; the receiving thread rebuilds on the next frame. */
@@ -89,8 +72,8 @@ final class VideoDecoderSession {
             sLastHoldNs = 0;
             // Changing the presentation policy must preserve the H.264 reference chain.
             // Mac senders can use a long GOP: waiting for another IDR can freeze for minutes.
-            if (sCodecHandler != null) {
-                sCodecHandler.removeCallbacks(feed);
+            if (sDecoder != null) {
+                sDecoder.cancel(feed);
                 sFeedScheduled = false;
             }
             feedCodecLocked();
@@ -126,7 +109,7 @@ final class VideoDecoderSession {
     private int oversizeInputs;
     private boolean reconnect;
 
-    static final class Frame {
+    private static final class Frame {
         final byte[] data;
         /** Sender NTP time this picture was captured at, or 0 for the parameter sets. */
         final long senderUs;
@@ -154,25 +137,15 @@ final class VideoDecoderSession {
     /** Tear down the decoder and all session timing. The UI owns its real surface. */
     void close() {
         synchronized (lifecycleLock) {
-            MediaCodec decoder;
-            HandlerThread thread;
+            VideoCodec decoder;
             synchronized (lock) {
                 closed = true;
                 decoder = sDecoder;
-                thread = sCodecThread;
-                sDecoder = null;
-                sCodecThread = null;
                 resetDecodeStateLocked();
-                sCodecHandler = null;
+                sDecoder = null;
                 sSpsPps = null;
             }
-            disposeDecoder(decoder, thread);
-            if (parkingSurface != null) {
-                parkingSurface.release();
-                parkingTexture.release();
-                parkingSurface = null;
-                parkingTexture = null;
-            }
+            if (decoder != null) decoder.close();
         }
         synchronized (lock) {
             if (sHeaderWidth == 0 && sHeaderHeight == 0 && sVideoWidth == 0 && sVideoHeight == 0) {
@@ -196,7 +169,7 @@ final class VideoDecoderSession {
                 params = sSpsPps;
                 if (sDecoder != null && !sNeedsRestart) {
                     try {
-                        sDecoder.setOutputSurface(surface != null ? surface : parkingSurface());
+                        sDecoder.setOutputSurface(surface);
                         if (surface != null) notifyVideoSize(sVideoWidth > 0 ? sVideoWidth : sHeaderWidth,
                                 sVideoHeight > 0 ? sVideoHeight : sHeaderHeight);
                         return;
@@ -215,146 +188,54 @@ final class VideoDecoderSession {
         sAwaitingIdr = true;
         sLastOutputNs = clock.getAsLong();
         sNeedsRestart = false;
+        oldestSinceNs = sLastHoldNs = 0;
         sPending.clear();
         sPendingBytes = 0;
         sSubmitted.clear();
         sFreeInputs.clear();
-        if (sCodecHandler != null) {
-            sCodecHandler.removeCallbacks(feed);
+        if (sDecoder != null) {
+            sDecoder.cancel(feed);
         }
         sFeedScheduled = false;
         lock.notifyAll();
     }
 
-    private void disposeDecoder(MediaCodec decoder, HandlerThread thread) {
-        if (decoder != null) {
-            try { decoder.stop(); } catch (Exception e) { /* ignore */ }
-            try { decoder.release(); } catch (Exception e) { /* ignore */ }
-        }
-        if (thread != null) {
-            thread.quitSafely();
-        }
-    }
-
-    /**
-     * Builds a decoder driven by callbacks instead of by polling. The receiving thread then only
-     * ever appends to {@link #sPending}, so a slow codec can no longer stall the socket reads.
-     */
+    /** Prepare outside the queue lock. The old instance cannot submit callbacks to its successor. */
     private void startDecoder(byte[] spsPps) {
         synchronized (lifecycleLock) {
-            MediaCodec oldDecoder;
-            HandlerThread oldThread;
-            Surface surface;
-            int width;
-            int height;
+            VideoCodec previous;
+            int width, height;
             synchronized (lock) {
                 if (closed) return;
-                oldDecoder = sDecoder;
-                oldThread = sCodecThread;
-                sDecoder = null;
-                sCodecThread = null;
+                previous = sDecoder;
                 resetDecodeStateLocked();
-                surface = sSurface;
+                sDecoder = null;
                 width = sHeaderWidth > 0 ? sHeaderWidth : DEFAULT_WIDTH;
                 height = sHeaderHeight > 0 ? sHeaderHeight : DEFAULT_HEIGHT;
             }
-            disposeDecoder(oldDecoder, oldThread);
-
+            if (previous != null) previous.close();
             if (spsPps == null) return;
 
-            MediaCodec decoder = null;
-            HandlerThread thread = null;
-            Handler handler = null;
+            VideoCodec decoder = null;
             try {
-                thread = new HandlerThread("VideoDecoder", android.os.Process.THREAD_PRIORITY_DISPLAY);
-                thread.start();
-                handler = new Handler(thread.getLooper());
-
-                decoder = configureDecoder(width, height, surface != null ? surface : parkingSurface(), handler, true);
+                decoder = codecs.create(this, width, height, sSurface);
                 synchronized (lock) {
                     sDecoder = decoder;
                     decoder.start();
+                    sConfigured = true;
+                    // Send SPS/PPS in-band before the first IDR for TV hardware decoders.
+                    sPending.addLast(new Frame(spsPps, 0, clock.getAsLong()));
+                    sPendingBytes = spsPps.length;
+                    feedCodecLocked();
                 }
-            } catch (Exception e) {
-                Log.e(TAG, "Failed to start decoder", e);
+            } catch (Exception failure) {
                 synchronized (lock) {
-                    if (sDecoder == decoder) sDecoder = null;
                     resetDecodeStateLocked();
-                    sCodecHandler = null;
+                    sDecoder = null;
                 }
-                disposeDecoder(decoder, thread);
-                return;
+                if (decoder != null) decoder.close();
+                Log.e(TAG, "Failed to start decoder", failure);
             }
-
-            synchronized (lock) {
-                sDecoder = decoder;
-                sCodecThread = thread;
-                sCodecHandler = handler;
-                sConfigured = true;
-                // The parameter sets are handed over in-band as the first access unit instead of
-                // through csd-0/csd-1: the sender repeats them whenever the geometry changes, and
-                // hardware decoders that drive a TV video plane only pick them up from the
-                // bitstream itself.
-                sPending.addLast(new Frame(spsPps, 0, clock.getAsLong()));
-                sPendingBytes += spsPps.length;
-                feedCodecLocked();
-            }
-            Log.i(TAG, "Decoder started at " + width + "x" + height);
-        }
-    }
-
-    private volatile String sDecoderTuning = "standard";
-
-    private String preferredCodec(int width, int height) {
-        if (Build.VERSION.SDK_INT < 29) return null;
-        String best = null;
-        int score = -1;
-        for (MediaCodecInfo info : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
-            if (info.isEncoder() || !info.isHardwareAccelerated()) continue;
-            try {
-                MediaCodecInfo.CodecCapabilities caps = info.getCapabilitiesForType("video/avc");
-                if (!caps.getVideoCapabilities().isSizeSupported(width, height)) continue;
-                int quality = caps.getVideoCapabilities().areSizeAndRateSupported(width, height, 60) ? 2 : 0;
-                if (Build.VERSION.SDK_INT >= 30 && caps.isFeatureSupported(
-                        MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)) quality++;
-                if (quality > score) { best = info.getName(); score = quality; }
-            } catch (IllegalArgumentException unsupported) { /* not AVC */ }
-        }
-        return best;
-    }
-
-    private MediaCodec configureDecoder(int width, int height, Surface surface,
-                                               Handler handler, boolean tryVendor) throws Exception {
-        String preferred = tryVendor ? preferredCodec(width, height) : null;
-        MediaCodec codec;
-        try {
-            codec = preferred == null ? MediaCodec.createDecoderByType("video/avc")
-                    : MediaCodec.createByCodecName(preferred);
-        } catch (Exception failure) {
-            if (preferred == null) throw failure;
-            return configureDecoder(width, height, surface, handler, false);
-        }
-        boolean vendor = tryVendor && "Amazon".equalsIgnoreCase(Build.MANUFACTURER)
-                && codec.getName().toLowerCase(java.util.Locale.ROOT).startsWith("omx.mtk.");
-        try {
-            MediaFormat format = MediaFormat.createVideoFormat("video/avc", width, height);
-            format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, MAX_INPUT_SIZE);
-            format.setInteger(MediaFormat.KEY_PRIORITY, 0);
-            format.setInteger(MediaFormat.KEY_OPERATING_RATE, 60);
-            if (tryVendor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
-            // Fire OS's MediaTek ACodec supports this before Android 11's standard key.
-            // Scope it to the tested vendor; older non-Amazon TVs can hang with this option.
-            if (vendor) format.setInteger("vdec-lowlatency", 1);
-            codec.setCallback(callback, handler);
-            codec.configure(format, surface, null, 0);
-            codec.setVideoScalingMode(MediaCodec.VIDEO_SCALING_MODE_SCALE_TO_FIT);
-            sDecoderTuning = vendor ? "amazon-mtk-low-latency" : "standard";
-            return codec;
-        } catch (Exception failure) {
-            try { codec.release(); } catch (Exception ignored) { }
-            if (!tryVendor) throw failure;
-            Log.w(TAG, "Vendor decoder tuning rejected, using standard configuration", failure);
-            return configureDecoder(width, height, surface, handler, false);
         }
     }
 
@@ -400,23 +281,9 @@ final class VideoDecoderSession {
         }
     }
 
-    /**
-     * Reads the real picture size from the decoder output format, honouring the crop
-     * rectangle when the codec pads the frame up to a macroblock multiple.
-     */
-    private void updateVideoSizeFromOutputFormat(MediaCodec source, MediaFormat format) {
-        int width = format.containsKey(MediaFormat.KEY_WIDTH) ? format.getInteger(MediaFormat.KEY_WIDTH) : 0;
-        int height = format.containsKey(MediaFormat.KEY_HEIGHT) ? format.getInteger(MediaFormat.KEY_HEIGHT) : 0;
-        if (format.containsKey("crop-left") && format.containsKey("crop-right")) {
-            width = format.getInteger("crop-right") - format.getInteger("crop-left") + 1;
-        }
-        if (format.containsKey("crop-top") && format.containsKey("crop-bottom")) {
-            height = format.getInteger("crop-bottom") - format.getInteger("crop-top") + 1;
-        }
-        if (width <= 0 || height <= 0) return;
-
+    void outputSize(VideoCodec source, int width, int height) {
         synchronized (lock) {
-            if (source != sDecoder || (width == sVideoWidth && height == sVideoHeight)) return;
+            if (source != sDecoder || sNeedsRestart || (width == sVideoWidth && height == sVideoHeight)) return;
             sVideoWidth = width;
             sVideoHeight = height;
             notifyVideoSize(width, height);
@@ -425,7 +292,10 @@ final class VideoDecoderSession {
 
     /** @param senderUs time on the sender's NTP clock at which this picture was captured */
     public void onVideoData(byte[] video, long senderUs) {
-        long receivedNs = clock.getAsLong();
+        enqueueVideo(video, senderUs, clock.getAsLong(), false);
+    }
+
+    private void enqueueVideo(byte[] video, long senderUs, long receivedNs, boolean recovering) {
         byte[] spsPps = null;
         synchronized (lock) {
             if (closed) return;
@@ -437,6 +307,9 @@ final class VideoDecoderSession {
             if (reconnect) throw new IllegalStateException("Video stream requires a fresh sync frame");
             if (sConfigured && age > 3_000_000_000L && receivedNs - sLastOutputNs > 3_000_000_000L) {
                 sNeedsRestart = true;
+            }
+            if (recovering && (!sConfigured || sNeedsRestart)) {
+                throw new IllegalStateException("Decoder unavailable");
             }
             if (sNeedsRestart) {
                 spsPps = sSpsPps;
@@ -452,8 +325,8 @@ final class VideoDecoderSession {
                 // Never discard compressed reference pictures to limit presentation latency:
                 // macOS may not send another IDR for minutes. Bound the queue with backpressure
                 // instead, releasing lock so codec callbacks can drain it while the reader waits.
-                MediaCodec decoder = sDecoder;
-                while (sConfigured && sDecoder == decoder
+                VideoCodec decoder = sDecoder;
+                while (sConfigured && !sNeedsRestart && sDecoder == decoder
                         && (sPending.size() >= MAX_PENDING_FRAMES
                         || sPendingBytes + video.length > 8 * 1024 * 1024)) {
                     try { lock.wait(20); }
@@ -479,12 +352,9 @@ final class VideoDecoderSession {
                 return;
             }
         }
-        startDecoder(spsPps);
         if (!isIdr(video)) throw new IllegalStateException("Decoder recovery needs a key frame");
-        synchronized (lock) {
-            if (!sConfigured || sNeedsRestart) throw new IllegalStateException("Decoder unavailable");
-        }
-        onVideoData(video, senderUs);
+        startDecoder(spsPps);
+        enqueueVideo(video, senderUs, receivedNs, true);
     }
 
     private long oldestAgeLocked(long nowNs) {
@@ -540,7 +410,7 @@ final class VideoDecoderSession {
             out.println("video_width=" + sVideoWidth);
             out.println("video_height=" + sVideoHeight);
             out.println("minimum_delay=" + sLowLatency);
-            out.println("decoder_tuning=" + sDecoderTuning);
+            out.println("decoder_tuning=" + (sDecoder == null ? "idle" : sDecoder.tuning()));
             out.println("frames_received=" + sFrameCount);
             out.println("frames_decoded=" + sOutputFrames);
             out.println("frames_dropped=" + sDroppedFrames);
@@ -564,7 +434,7 @@ final class VideoDecoderSession {
     }
 
     private void feedCodecLocked() {
-        MediaCodec decoder = sDecoder;
+        VideoCodec decoder = sDecoder;
         if (decoder == null || sNeedsRestart) return;
 
         while (!sFreeInputs.isEmpty() && !sPending.isEmpty()) {
@@ -604,10 +474,9 @@ final class VideoDecoderSession {
                     sSubmitted.put(ptsUs, new Timing(frame));
                     sQueueMaxNs = Math.max(sQueueMaxNs, clock.getAsLong() - frame.receivedNs);
                 }
-                try { decoder.queueInputBuffer(index, 0, frame.data.length, ptsUs, 0); }
-                catch (IllegalStateException failure) { sSubmitted.remove(ptsUs); sNeedsRestart = true; throw failure; }
+                decoder.submit(index, frame.data.length, ptsUs);
             } catch (IllegalStateException e) {
-                sNeedsRestart = true;
+                codecFailed(decoder);
                 Log.w(TAG, "Codec rejected input buffer " + index, e);
                 return;
             }
@@ -615,7 +484,7 @@ final class VideoDecoderSession {
     }
 
     /** How much longer this frame has to wait for the audio, 0 if it should go through now. */
-    long holdTimeNsLocked(Frame frame) {
+    private long holdTimeNsLocked(Frame frame) {
         // The parameter sets belong to no instant in particular and must never be delayed
         sLastHoldNs = 0;
         if (sLowLatency || frame.senderUs <= 0) return 0;
@@ -630,10 +499,9 @@ final class VideoDecoderSession {
     }
 
     private void scheduleFeedLocked(long delayNs) {
-        Handler handler = sCodecHandler;
-        if (handler == null || sFeedScheduled) return;
+        if (sDecoder == null || sFeedScheduled) return;
         sFeedScheduled = true;
-        handler.postDelayed(feed, Math.max(1L, delayNs / 1_000_000L));
+        sDecoder.schedule(feed, Math.max(1L, delayNs / 1_000_000L));
     }
 
     /** Retries the hand-off once the frame at the head of the queue has become due. */
@@ -647,78 +515,57 @@ final class VideoDecoderSession {
         }
     };
 
-    private final MediaCodec.Callback callback = new MediaCodec.Callback() {
-        @Override
-        public void onInputBufferAvailable(MediaCodec codec, int index) {
-            synchronized (lock) {
-                if (codec != sDecoder) return;
-                sFreeInputs.addLast(index);
-                feedCodecLocked();
-            }
+    void inputAvailable(VideoCodec codec, int index) {
+        synchronized (lock) {
+            if (codec != sDecoder || sNeedsRestart) return;
+            sFreeInputs.addLast(index);
+            feedCodecLocked();
         }
+    }
 
-        @Override
-        public void onOutputBufferAvailable(MediaCodec codec, int index, MediaCodec.BufferInfo info) {
-            synchronized (lock) {
-                if (codec != sDecoder) return;
-                sLastOutputNs = clock.getAsLong(); sOutputFrames++;
-                Timing submitted = sSubmitted.get(info.presentationTimeUs);
-                if (submitted != null) {
-                    sSubmitted.remove(info.presentationTimeUs);
-                    long latency = Math.max(0, sLastOutputNs - submitted.receivedNs);
-                    if (submitted.senderUs > 0) {
-                        if (firstOutputNs == 0) {
-                            firstOutputNs = sLastOutputNs;
-                            firstSenderUs = submitted.senderUs;
-                        }
-                        relativeDriftUs = (sLastOutputNs - firstOutputNs) / 1000 - (submitted.senderUs - firstSenderUs);
+    void outputAvailable(VideoCodec codec, int index, long ptsUs) {
+        synchronized (lock) {
+            if (codec != sDecoder || sNeedsRestart) return;
+            sLastOutputNs = clock.getAsLong(); sOutputFrames++;
+            Timing submitted = sSubmitted.get(ptsUs);
+            if (submitted != null) {
+                sSubmitted.remove(ptsUs);
+                long latency = Math.max(0, sLastOutputNs - submitted.receivedNs);
+                if (submitted.senderUs > 0) {
+                    if (firstOutputNs == 0) {
+                        firstOutputNs = sLastOutputNs;
+                        firstSenderUs = submitted.senderUs;
                     }
-                    sDecodeCount++; sDecodeTotalNs += latency;
-                    sDecodeMaxNs = Math.max(sDecodeMaxNs, latency);
-                    sDecodeHistogram[(int) Math.min(511, latency / 1_000_000)]++;
+                    relativeDriftUs = (sLastOutputNs - firstOutputNs) / 1000 - (submitted.senderUs - firstSenderUs);
                 }
+                sDecodeCount++; sDecodeTotalNs += latency;
+                sDecodeMaxNs = Math.max(sDecodeMaxNs, latency);
+                sDecodeHistogram[(int) Math.min(511, latency / 1_000_000)]++;
             }
-            // Straight to the screen: the wait for the audio already happened before this frame
-            // was handed to the decoder, so there is nothing left to time here.
             try {
-                // Explicit local time avoids the remote PTS and bypasses any audio hold here.
-                // SurfaceView can replace older decoded pictures in the same VSYNC safely.
-                synchronized (lock) {
-                    if (codec != sDecoder) return;
-                    if (sSurface == null) codec.releaseOutputBuffer(index, false);
-                    else codec.releaseOutputBuffer(index, clock.getAsLong());
-                }
-            } catch (IllegalStateException e) {
-                Log.w(TAG, "Codec rejected output buffer " + index, e);
+                // Use local time for presentation. The audio hold already happened on input.
+                codec.releaseOutput(index, sSurface != null, clock.getAsLong());
+            } catch (IllegalStateException failure) {
+                codecFailed(codec);
+                Log.w(TAG, "Codec rejected output buffer " + index, failure);
             }
         }
+    }
 
-        @Override
-        public void onOutputFormatChanged(MediaCodec codec, MediaFormat format) {
-            synchronized (lock) {
-                // A decoder that is on its way out may still report the geometry of the previous
-                // session, which would put a stale size back on the surface
-                if (codec != sDecoder) return;
+    void codecFailed(VideoCodec codec) {
+        synchronized (lock) {
+            if (codec != sDecoder || sNeedsRestart) return;
+            // Never stop a decoder from its own callback thread. The reader rebuilds it.
+            sDroppedFrames += sSubmitted.size();
+            for (Frame pending : sPending) {
+                if (pending.data != sSpsPps) sDroppedFrames++;
             }
-            Log.i(TAG, "Output format changed: " + format);
-            updateVideoSizeFromOutputFormat(codec, format);
+            sNeedsRestart = true;
+            sPending.clear();
+            sPendingBytes = 0;
+            sSubmitted.clear();
+            sFreeInputs.clear();
+            lock.notifyAll();
         }
-
-        @Override
-        public void onError(MediaCodec codec, MediaCodec.CodecException e) {
-            Log.e(TAG, "Decoder error, recoverable=" + e.isRecoverable(), e);
-            synchronized (lock) {
-                if (codec != sDecoder) return;
-                // Rebuilding here would deadlock against this very callback thread, so only
-                // flag it and let the receiving thread do the work on the next frame
-                sNeedsRestart = true;
-                sPending.clear();
-                sPendingBytes = 0;
-                sSubmitted.clear();
-                sFreeInputs.clear();
-                lock.notifyAll();
-            }
-        }
-    };
-
+    }
 }

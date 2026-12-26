@@ -9,8 +9,8 @@ HSPLcom/airplay/android/ReceiverManager;->update()V
 HSPLcom/airplay/android/VideoDecoderSession;->setSurface(Landroid/view/Surface;)V
 HPLcom/airplay/android/VideoDecoderSession;->feedCodecLocked()V
 HPLcom/airplay/android/VideoDecoderSession;->onVideoData([BJ)V
-HPLcom/airplay/android/VideoDecoderSession$2;->onInputBufferAvailable(Landroid/media/MediaCodec;I)V
-HPLcom/airplay/android/VideoDecoderSession$2;->onOutputBufferAvailable(Landroid/media/MediaCodec;ILandroid/media/MediaCodec$BufferInfo;)V
+HPLcom/airplay/android/AndroidVideoCodec;->onInputBufferAvailable(Landroid/media/MediaCodec;I)V
+HPLcom/airplay/android/AndroidVideoCodec;->onOutputBufferAvailable(Landroid/media/MediaCodec;ILandroid/media/MediaCodec$BufferInfo;)V
 HPLcom/airplay/android/server/AudioReceiver;->run()V
 HPLcom/airplay/android/server/AudioReceiver;->decode(Lcom/airplay/android/server/AudioReceiver$EncodedFrame;)V
 HPLcom/airplay/android/server/AudioReceiver;->drain(J)V

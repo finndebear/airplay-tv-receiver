@@ -60,12 +60,19 @@ public class AudioPlayer {
     private static volatile int sOutputLatencyMs = -1;
 
     private final LongSupplier clock;
+    private final java.util.function.LongConsumer waitForSpace;
     private long stableSinceNs;
     private long shortStarts;
     private long writeRetries;
     private static final long STABLE_NS = 120_000_000_000L;
 
     AudioPlayer(int rate, int channels, AudioTrack track, LongSupplier clock) {
+        this(rate, channels, track, clock, java.util.concurrent.locks.LockSupport::parkNanos);
+    }
+
+    AudioPlayer(int rate, int channels, AudioTrack track, LongSupplier clock,
+                java.util.function.LongConsumer waitForSpace) {
+        this.waitForSpace = waitForSpace;
         this.sampleRate = rate;
         this.appliedRate = rate;
         this.reserve = new AudioReserve(rate);
@@ -250,7 +257,7 @@ public class AudioPlayer {
                 // This is the dedicated playback thread, never the UDP or codec worker.
                 writeRetries++;
                 long remainingNs = (audio.length - offset) * 1_000_000_000L / (bytesPerFrame * sampleRate);
-                java.util.concurrent.locks.LockSupport.parkNanos(Math.min(4_000_000L, remainingNs));
+                waitForSpace.accept(Math.min(4_000_000L, remainingNs));
                 continue;
             }
             offset += written;
@@ -283,7 +290,7 @@ public class AudioPlayer {
         if (anchorSenderUs == AvSync.NO_TIME) return;
         AudioTimestamp ts = new AudioTimestamp();
         if (!track.getTimestamp(ts) || ts.framePosition > framesWritten
-                || Math.abs(System.nanoTime() - ts.nanoTime) > 500_000_000L) {
+                || Math.abs(clock.getAsLong() - ts.nanoTime) > 500_000_000L) {
             AvSync.onAudioStopped();
             return;
         }
@@ -310,10 +317,10 @@ public class AudioPlayer {
         int totalMs = -1;
         AudioTimestamp ts = new AudioTimestamp();
         if (track.getTimestamp(ts) && ts.framePosition > 0 && ts.framePosition <= framesWritten
-                && Math.abs(System.nanoTime() - ts.nanoTime) <= 500_000_000L) {
+                && Math.abs(clock.getAsLong() - ts.nanoTime) <= 500_000_000L) {
             long aheadFrames = framesWritten - ts.framePosition;
             long presentedAtNs = ts.nanoTime + aheadFrames * 1_000_000_000L / sampleRate;
-            totalMs = (int) Math.max(0, (presentedAtNs - System.nanoTime()) / 1_000_000L);
+            totalMs = (int) Math.max(0, (presentedAtNs - clock.getAsLong()) / 1_000_000L);
         }
         sOutputLatencyMs = totalMs;
     }
