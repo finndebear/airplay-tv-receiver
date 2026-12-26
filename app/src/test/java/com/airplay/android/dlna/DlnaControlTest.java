@@ -168,6 +168,18 @@ public class DlnaControlTest {
         assertEquals(2000, MediaSource.cacheMs(MOVIE));
     }
 
+    @Test public void deviceDescriptionPlacesDlnaExtensionAfterStandardFields() throws Exception {
+        String xml = DlnaXmls.deviceDescription("TV & kitchen", "id", "http://192.168.1.2:49152/");
+        assertTrue(xml.indexOf("</serviceList>") < xml.indexOf("<dlna:X_DLNADOC>"));
+        DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
+        factory.setNamespaceAware(true);
+        Element root = factory.newDocumentBuilder().parse(new java.io.ByteArrayInputStream(
+                xml.getBytes(StandardCharsets.UTF_8))).getDocumentElement();
+        assertEquals("TV & kitchen", root.getElementsByTagName("friendlyName").item(0).getTextContent());
+        assertEquals(3, root.getElementsByTagName("service").getLength());
+        assertEquals(1, root.getElementsByTagNameNS("urn:schemas-dlna-org:device-1-0", "X_DLNADOC").getLength());
+    }
+
     @Test public void allScpdArgumentsReferenceDeclaredStateVariables() throws Exception {
         for (String service : new String[]{"AVTransport", "RenderingControl", "ConnectionManager"}) {
             byte[] xml = DlnaXmls.document("/scpd/" + service + ".xml", null);
@@ -177,7 +189,7 @@ public class DlnaControlTest {
             NodeList states = root.getElementsByTagName("stateVariable");
             for (int i = 0; i < states.getLength(); i++) {
                 Element state = (Element) states.item(i);
-                assertEquals("no", state.getAttribute("sendEvents"));
+                assertEquals("0", state.getAttribute("sendEvents"));
                 assertTrue(names.add(state.getElementsByTagName("name").item(0).getTextContent()));
             }
             NodeList args = root.getElementsByTagName("argument");

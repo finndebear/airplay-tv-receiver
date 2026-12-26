@@ -26,12 +26,12 @@ final class DlnaXmls {
                 + "<modelName>AirPlay Receiver</modelName>\n"
                 + "<modelNumber>1.6</modelNumber>\n"
                 + "<UDN>uuid:" + uuid + "</UDN>\n"
-                + "<dlna:X_DLNADOC>MR-1.0</dlna:X_DLNADOC>\n"
                 + "<serviceList>\n"
                 + service("AVTransport", "AVTransport")
                 + service("RenderingControl", "RenderingControl")
                 + service("ConnectionManager", "ConnectionManager")
                 + "</serviceList>\n"
+                + "<dlna:X_DLNADOC>MR-1.0</dlna:X_DLNADOC>\n"
                 + "</device>\n"
                 + "</root>\n";
     }
