@@ -1,5 +1,7 @@
 # AirPlay & DLNA Receiver for Android TV
 
+Development happens on [`develop`](https://github.com/stpork/airplay-tv-receiver/tree/develop) in the stpork fork. Releases come from [`main`](https://github.com/stpork/airplay-tv-receiver/tree/main) after acceptance. See [AGENTS.md](AGENTS.md) for clone setup, upstream integration, checks and release rules.
+
 A local receiver for Android TV, Google TV and Fire TV, Android 8.0 or later. Each device displays **one session**. A paused DLNA player keeps the screen until playback ends. Other senders receive a busy response.
 
 | Feature | Behavior |
@@ -21,6 +23,8 @@ Install the signed APK with `adb -s <device> install -r <apk>`. Open the app and
 Optional sender approval is off by default. For AirPlay the app remembers the verified sender identity. For DLNA it remembers only the sender IP, which can be reassigned. Approval is separate from AirPlay PIN/SRP. Reconnect after approval. Revoke entries under Trusted devices. If the receiver identity is unreadable, reset it explicitly in Settings and pair again.
 
 ## По-русски
+
+В форке `stpork` разработка и проверка идут в `develop`. После приёмки изменения попадают в `main`, откуда выпускаются релизы. [Инструкция для Codex и разработчиков](AGENTS.md) описывает настройку после клонирования, подключение оригинала и порядок проверок.
 
 Приёмник показывает одну сессию AirPlay или DLNA. Подключите телевизор и Mac, iPhone или iPad к одной локальной сети. На Android 17 разрешите доступ к локальной сети. Откройте ресивер и выберите его в «Повторе экрана». Картинка сохраняет пропорции, поля полностью чёрные, меню скрывается автоматически.
 
