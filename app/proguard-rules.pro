@@ -8,12 +8,10 @@
 -assumenosideeffects class android.util.Log {
     public static int v(...);
     public static int d(...);
-    public static int i(...);
 }
 -assumenosideeffects interface org.slf4j.Logger {
     public void trace(...);
     public void debug(...);
-    public void info(...);
 }
 # Optional JVM integrations never used by this Android receiver.
 -dontwarn org.apache.log4j.**

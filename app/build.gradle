@@ -4,13 +4,35 @@ plugins {
 
 // Release signing material is local and excluded from version control.
 def keystorePropertiesFile = rootProject.file('keystore.properties')
-def useReleaseKeystore = keystorePropertiesFile.exists()
+def signingDir = providers.environmentVariable("AIREL_SIGNING_DIR").orNull
+def keys = rootProject.file(signingDir ?: "${System.getProperty('user.home')}/.config/airel/android")
+def localKey = new File(keys, 'airel.p12')
 def keystoreProperties = new Properties()
-if (useReleaseKeystore) {
+if (localKey.isFile() || signingDir) {
+    def password = new File(keys, 'store.pass').text.trim()
+    def store = java.security.KeyStore.getInstance('PKCS12')
+    localKey.withInputStream { store.load(it, password.toCharArray()) }
+    def cert = new File(keys, 'airel.pem').withInputStream {
+        java.security.cert.CertificateFactory.getInstance('X.509').generateCertificate(it)
+    }
+    if (!store.isKeyEntry('airel') || store.getCertificate('airel') != cert) {
+        throw new GradleException('Airel signing certificate mismatch')
+    }
+    keystoreProperties.putAll([storeFile: localKey.absolutePath, storePassword: password,
+                               keyAlias: 'airel', keyPassword: password])
+} else if (keystorePropertiesFile.isFile()) {
+    // Older checkouts may use a JKS path relative to the repository root.
     keystorePropertiesFile.withInputStream { keystoreProperties.load(it) }
+    keystoreProperties['storeFile'] = rootProject.file(keystoreProperties['storeFile']).absolutePath
 }
+def useReleaseKeystore = !keystoreProperties.isEmpty()
+
+// The normal Gradle release and CI remain distribution builds. The wrapper
+// requests the same optimizer with application diagnostics for 'release'.
+def diagnostic = providers.gradleProperty('airelInfo').orNull == 'true'
 
 android {
+    buildFeatures { buildConfig = true }
     namespace = 'com.airplay.android'
     compileSdk = 37
     buildToolsVersion = "37.0.0"
@@ -40,6 +62,8 @@ android {
             shrinkResources = true
             debuggable = false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            if (!diagnostic) proguardFile 'production.pro'
+            buildConfigField 'boolean', 'APP_LOGS', diagnostic.toString()
             signingConfig = useReleaseKeystore ? signingConfigs.release : null
         }
         if (providers.gradleProperty('measureStartup').isPresent()) {
@@ -51,6 +75,8 @@ android {
             }
         }
         debug {
+            buildConfigField 'boolean', 'APP_LOGS', 'true'
+            applicationIdSuffix = '.dev'
             minifyEnabled = false
         }
     }

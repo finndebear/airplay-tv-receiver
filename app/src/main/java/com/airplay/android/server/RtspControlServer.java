@@ -79,7 +79,8 @@ public class RtspControlServer {
     public void start(InetAddress address) throws Exception {
         io.netty.util.internal.logging.InternalLoggerFactory.setDefaultFactory(
                 io.netty.util.internal.logging.JdkLoggerFactory.INSTANCE);
-        java.util.logging.Logger.getLogger("").setLevel(java.util.logging.Level.WARNING);
+        java.util.logging.Logger.getLogger("").setLevel(com.airplay.android.BuildConfig.APP_LOGS
+                ? java.util.logging.Level.INFO : java.util.logging.Level.OFF);
         bossGroup = new NioEventLoopGroup(1);
         workerGroup = new NioEventLoopGroup(1);
         sessions = new DefaultEventExecutorGroup(1);

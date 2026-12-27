@@ -38,6 +38,36 @@ git clone --branch develop https://github.com/stpork/airplay-tv-receiver.git
 cd airplay-tv-receiver
 ```
 
+## Build and run
+
+The checkout includes the shared [mobile CLI](scripts/mobile_runner.py). Use
+the prerequisites below, `./run.sh help` for syntax and `./run.sh devices`
+to list devices. Airel targets Android only. Every APK is portable across
+supported CPU architectures. The optional benchmark stays separate.
+
+```text
+./run.sh debug|release|production [android] [medium|avg|tv|phone] [-s SERIAL] [build]
+```
+
+| Command | Result |
+|---|---|
+| `./run.sh debug` | Development APK with debug symbols, debug signing and separate ID `com.airplay.android.dev` |
+| `./run.sh release tv` | Optimized, minified APK with R8 and resource shrinking, INFO and higher application logs, on Android TV |
+| `./run.sh production phone` | Distribution APK with application logs removed on the first authorized USB device |
+| `./run.sh debug medium`, `./run.sh release avg` | Reuse or boot the corresponding shared AVD |
+| `./run.sh production -s SERIAL` | Use exactly this ADB transport, including an explicitly connected TV |
+| `./run.sh production build` | Build only. Equivalent to `./run.sh production --build-only` or `./run.sh apk` |
+| `./run.sh bundle` | Signed production AAB. This Java app has no native libraries requiring ABI splits |
+| `./run.sh lint`, `./run.sh lint-release` | Production or release APK plus Android Lint, with a separate output name |
+
+Without a selector the launcher picks the first running shared AVD, then an
+authorized USB device, otherwise it boots `TV_1080_API36`. Explicit selection
+never falls back to another device. `build` accepts no device selector.
+Installs use `adb install -r` with no automatic uninstall or data reset.
+Validated files go to `../builds/airel-<version>-<target>.apk` or `.aab`.
+Keep the records in `../builds/symbols/airel/` with the matching R8 mapping.
+The CLI does not publish to a store or GitHub.
+
 ## Release builds
 
 Use JDK 21, Bash, Python 3.9+ and the Gradle wrapper in the checkout. Point `ANDROID_HOME` at the SDK root. Set `JAVA_HOME` to JDK 21 if another Java version is selected. If the SDK packages are missing, install them with the Android command-line tools.
@@ -59,7 +89,16 @@ The script runs unit tests and release lint, assembles one portable APK, checks 
 | Fresh clone | `app-release-unsigned.apk` for inspection and CI |
 | Configured signing | `app-release.apk` for installation |
 
-For a local signed build, copy [keystore.properties.example](keystore.properties.example) to `keystore.properties` and fill it in privately with the existing key. Preserve the key for updates. Keep the matching R8 mapping, APK and inventory with your private build artifacts. For a development install on a dedicated test device, `./gradlew assembleDebug` uses Android debug signing. It cannot update a production-signed install.
+For signed builds put `airel.p12` (alias `airel`), `store.pass` and the matching
+public certificate `airel.pem` in `~/.config/airel/android/`. Override the
+directory with `AIREL_SIGNING_DIR`. The folder should be private (0700), files
+0600. Keep an encrypted backup outside Git. Existing checkouts without this
+configuration can use the legacy [keystore.properties](keystore.properties.example)
+format. Preserve the signing identity for updates. An APK signed by an unrelated
+key cannot directly replace an installed release. The wrapper requires signing
+for release, production and bundle. Direct `./gradlew assembleRelease` retains
+the production logging policy and supports unsigned inspection on a clean clone.
+Keep the license inventory with your private build artifacts.
 
 ## Diagnostics
 
