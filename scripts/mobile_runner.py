@@ -31,6 +31,7 @@ class Options:
     serial: str = ""
     build: bool = False
     abi: str = "arm64-v8a"
+    selected_kind: str = ""
 
     @property
     def sdk(self):
@@ -96,19 +97,20 @@ def parse(args, apple=False, mac=False):
 
 
 def help_text(apple, mac):
+    apk_kind = "portable" if os.environ.get("MOBILE_PORTABLE") == "1" else "ARM32"
     print("""./run.sh debug|release|production [android%s] [medium|avg|tv|phone] [-s ID] [build]
   debug       development build, DEBUG and higher
   release     optimized build, INFO and higher
   production  distribution optimizations, application logs off
   build       build only (--build-only), without contacting devices
   phone       first USB phone, or use -s SERIAL for an exact device
-  android-arm ARM32 release/production APK, build only
+  android-arm %s release/production APK, build only
   bundle      signed production AAB
   apk         production APK, build only
   lint        production APK + Android lint
   lint-release  release APK + Android lint
   devices     list devices and emulator profiles
-  help        show this help""" % ("|ios" if apple else ""))
+  help        show this help""" % ("|ios" if apple else "", apk_kind))
     if apple:
         print("""  ios         shorthand for debug ios (iPhone Simulator)
   ios phone   after a target, run on a provisioned iPhone
@@ -241,14 +243,18 @@ def setup_android():
             break
 
 
-def connections():
+def connections(only_serial="", *, physical_only=False):
     rows = []
     for line in output("adb", "devices", "-l").splitlines():
         fields = line.split()
         if len(fields) < 2 or fields[1] != "device":
             continue
         serial = fields[0]
+        if only_serial and serial != only_serial:
+            continue
         if serial.startswith("emulator-"):
+            if physical_only:
+                continue
             try:
                 name = output("adb", "-s", serial, "emu", "avd", "name", timeout=5).splitlines()[0]
             except (sp.SubprocessError, IndexError):
@@ -264,16 +270,22 @@ def start_avd(name):
         raise RuntimeError(f"No AVD named {name}. Run ./run.sh devices")
     print(f"Starting existing AVD {name}", flush=True)
     with tempfile.NamedTemporaryFile(prefix="mobile-emulator-", suffix=".log", delete=False) as log:
-        proc = sp.Popen(["emulator", "-avd", name, "-no-snapshot-save"],
-                        start_new_session=True, stdin=sp.DEVNULL, stdout=log, stderr=sp.STDOUT)
-    end = time.monotonic() + 180
-    while time.monotonic() < end:
-        for serial, avd in connections():
-            if avd == name:
-                return serial
-        if proc.poll() is not None:
-            break
-        time.sleep(2)
+        keep_log = False
+        try:
+            proc = sp.Popen(["emulator", "-avd", name, "-no-snapshot-save"],
+                            start_new_session=True, stdin=sp.DEVNULL, stdout=log, stderr=sp.STDOUT)
+            end = time.monotonic() + 180
+            while time.monotonic() < end:
+                for serial, avd in connections():
+                    if avd == name:
+                        return serial
+                if proc.poll() is not None:
+                    break
+                time.sleep(2)
+            keep_log = True
+        finally:
+            if not keep_log:
+                Path(log.name).unlink(missing_ok=True)
     raise RuntimeError(f"Could not start {name}. See {log.name}")
 
 
@@ -281,12 +293,14 @@ def select_android(opts, rows, default):
     avd = AVDS.get(opts.device)
     if opts.serial:
         kind = dict(rows).get(opts.serial)
-        if not kind or (avd and avd != kind) or (opts.device == "phone" and kind not in ("usb", "network")):
+        # A private AVD can itself be named "usb" or "network".
+        physical = kind in ("usb", "network") and not opts.serial.startswith("emulator-")
+        if not kind or (avd and avd != kind) or (opts.device == "phone" and not physical):
             raise RuntimeError("Requested ADB device unavailable or incompatible with the selector")
         return opts.serial, None
     if avd:
         return next((s for s, name in rows if name == avd), ""), avd
-    usb = next((s for s, kind in rows if kind == "usb"), "")
+    usb = next((s for s, kind in rows if kind == "usb" and not s.startswith("emulator-")), "")
     if opts.device == "phone":
         if not usb:
             raise RuntimeError("No authorized physical USB device. Use -s SERIAL for a specific device")
@@ -297,9 +311,14 @@ def select_android(opts, rows, default):
 
 
 def android_device(opts):
-    serial, avd = select_android(opts, connections(), os.environ["MOBILE_DEFAULT"])
-    if not serial:
+    rows = connections(opts.serial, physical_only=opts.device == "phone")
+    serial, avd = select_android(opts, rows, os.environ["MOBILE_DEFAULT"])
+    # An emulator serial names a port that a different AVD can reuse during the build.
+    if serial:
+        opts.selected_kind = dict(rows)[serial]
+    else:
         serial = start_avd(avd)
+        opts.selected_kind = avd
     end = time.monotonic() + 300
     while True:
         try:
@@ -322,8 +341,6 @@ def android_device(opts):
 
 def launch_android(apk, serial, opts):
     adb = ["adb", "-s", serial]
-    if serial not in dict(connections()):
-        raise RuntimeError(f"Lost device {serial}")
     tools = Path(os.environ["ANDROID_HOME"]) / "build-tools"
     latest = max((d for d in tools.iterdir() if re.fullmatch(r"\d+(\.\d+)+", d.name)),
                  key=lambda d: tuple(map(int, d.name.split("."))))
@@ -336,6 +353,9 @@ def launch_android(apk, serial, opts):
     activity = re.search(r"^launchable-activity: name='([\w.$]+)'", manifest, re.M)
     if not activity:
         raise RuntimeError("No Android launcher activity")
+    kind = dict(connections(serial)).get(serial)
+    if not kind or (opts.selected_kind and kind != opts.selected_kind):
+        raise RuntimeError(f"Lost or changed device {serial}")
     # A rejected upgrade must never turn into an uninstall or a downgrade.
     run(*adb, "install", "-r", apk, timeout=180)
     result = output(*adb, "shell", "am", "start", "-W", "-n",

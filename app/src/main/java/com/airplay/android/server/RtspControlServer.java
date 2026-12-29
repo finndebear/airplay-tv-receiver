@@ -126,10 +126,9 @@ public class RtspControlServer {
             mirroring = mirroringReceiver;
             mirroringReceiver = null;
         }
-        if (mirroring != null) {
-            Log.i(TAG, "Ending the video session");
-            mirroring.stop();
-        }
+        if (mirroring == null) return;
+        Log.i(TAG, "Ending the video session");
+        mirroring.stop();
         VideoHolder.notifySessionEnded();
         callback.onVideoStopped();
     }
@@ -176,6 +175,7 @@ public class RtspControlServer {
 
         private final AirPlay airPlay;
         private long activityNs;
+        private java.util.concurrent.ScheduledFuture<?> idleCheck;
 
         RtspHandler(AirPlay airPlay) {
             this.airPlay = airPlay;
@@ -183,7 +183,7 @@ public class RtspControlServer {
 
         @Override public void channelActive(ChannelHandlerContext ctx) throws Exception {
             activityNs = System.nanoTime();
-            ctx.executor().schedule(() -> checkIdle(ctx), 15, TimeUnit.SECONDS);
+            idleCheck = ctx.executor().schedule(() -> checkIdle(ctx), 15, TimeUnit.SECONDS);
             super.channelActive(ctx);
         }
 
@@ -197,7 +197,7 @@ public class RtspControlServer {
                 timeout = 300;
             }
             if (System.nanoTime() - active >= TimeUnit.SECONDS.toNanos(timeout)) ctx.close();
-            else ctx.executor().schedule(() -> checkIdle(ctx), 10, TimeUnit.SECONDS);
+            else idleCheck = ctx.executor().schedule(() -> checkIdle(ctx), 10, TimeUnit.SECONDS);
         }
 
         /** Scheduled on the same executor as SETUP and TEARDOWN. Old readers cannot end replacements. */
@@ -214,6 +214,7 @@ public class RtspControlServer {
 
         @Override
         public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+            if (idleCheck != null) idleCheck.cancel(false);
             Log.i(TAG, "Control connection closed");
             synchronized (sessionLock) {
                 if (owner == this) {
@@ -320,34 +321,27 @@ public class RtspControlServer {
         }
 
         private FullHttpResponse handleSetup(ChannelHandlerContext ctx, FullHttpRequest request, DefaultFullHttpResponse response) throws Exception {
+            // SETUP is serialized on the session executor. A busy receiver must not
+            // open an approval dialog over the current sender's presentation.
+            if (owner != null && owner != this) {
+                return response.setStatus(RtspResponseStatuses.NOT_ENOUGH_BANDWIDTH);
+            }
             if (!callback.approveSender(airPlay.senderIdentity(), String.valueOf(ctx.channel().remoteAddress()))) {
                 return response.setStatus(RtspResponseStatuses.FORBIDDEN);
             }
             synchronized (sessionLock) {
-                if (owner != null && owner != this) {
-                    return response.setStatus(RtspResponseStatuses.NOT_ENOUGH_BANDWIDTH);
-                }
                 owner = this;
             }
 
             InetAddress local = address(ctx.channel().localAddress());
             InetAddress peer = address(ctx.channel().remoteAddress());
-            request.content().markReaderIndex();
-            MediaStreamInfo mediaStreamInfo = null;
+            MediaStreamInfo mediaStreamInfo;
             try {
-                mediaStreamInfo = airPlay.rtspGetMediaStreamInfo(
-                        new ByteBufInputStream(request.content()));
+                mediaStreamInfo = airPlay.rtspSetup(new ByteBufInputStream(request.content()));
             } catch (Exception e) {
                 return response.setStatus(RtspResponseStatuses.BAD_REQUEST);
             }
-
-            if (mediaStreamInfo == null) {
-                // Encryption setup - reset reader index and parse ekey/eiv
-                request.content().resetReaderIndex();
-                airPlay.rtspSetupEncryption(new ByteBufInputStream(request.content()));
-                Log.i(TAG, "Encryption setup done");
-                return response;
-            }
+            if (mediaStreamInfo == null) return response;
 
             switch (mediaStreamInfo.getStreamType()) {
                 case VIDEO: {
@@ -450,20 +444,16 @@ public class RtspControlServer {
         }
 
         private void handleTeardown(FullHttpRequest request) {
-            MediaStreamInfo info = null;
+            java.util.Set<MediaStreamInfo.StreamType> streams = null;
             try {
-                if (request.content().isReadable()) info = airPlay.rtspGetMediaStreamInfo(new ByteBufInputStream(request.content()));
+                if (request.content().isReadable()) {
+                    streams = airPlay.rtspTeardownStreams(new ByteBufInputStream(request.content()));
+                }
             } catch (Exception e) {
                 Log.w(TAG, "Could not read the teardown body, treating it as a full teardown", e);
             }
-            Log.i(TAG, "TEARDOWN: " + (info != null ? info.getStreamType() : "all"));
-            // A body naming one stream tears down only that one; an empty one ends the session
-            if (info == null || info.getStreamType() == MediaStreamInfo.StreamType.VIDEO) {
-                endVideo();
-            }
-            if (info == null || info.getStreamType() == MediaStreamInfo.StreamType.AUDIO) {
-                endAudio();
-            }
+            if (streams == null || streams.contains(MediaStreamInfo.StreamType.VIDEO)) endVideo();
+            if (streams == null || streams.contains(MediaStreamInfo.StreamType.AUDIO)) endAudio();
             releaseIfIdle();
         }
 

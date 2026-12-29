@@ -13,6 +13,12 @@ else:
 
 
 class Arguments(unittest.TestCase):
+    def test_android_arm_help_matches_project_packaging(self):
+        for portable, expected in (("1", "portable"), ("0", "ARM32")):
+            with patch.dict(os.environ, MOBILE_PORTABLE=portable), patch("builtins.print") as show:
+                cli.help_text(False, False)
+                self.assertIn(f"android-arm {expected} release/production APK", show.call_args.args[0])
+
     def test_device_matrix(self):
         for target in cli.TARGETS:
             for device in [*cli.AVDS, "phone"]:
@@ -64,6 +70,74 @@ class Arguments(unittest.TestCase):
 
 
 class Devices(unittest.TestCase):
+    @patch.object(cli, "output", return_value=cli.AVDS["tv"])
+    @patch.object(cli.sp, "Popen")
+    @patch.object(cli, "connections")
+    def test_emulator_log_kept_only_for_reported_failure(self, connections, popen, output):
+        name = cli.AVDS["tv"]
+        with tempfile.TemporaryDirectory() as temp, patch.object(tempfile, "tempdir", temp), patch("builtins.print"):
+            connections.return_value = [("emulator-5554", name)]
+            self.assertEqual(cli.start_avd(name), "emulator-5554")
+            self.assertEqual(list(Path(temp).iterdir()), [])
+            connections.return_value = []
+            popen.return_value.poll.return_value = 1
+            with self.assertRaises(RuntimeError) as failure:
+                cli.start_avd(name)
+            log, = Path(temp).iterdir()
+            self.assertIn(str(log), str(failure.exception))
+            popen.side_effect = OSError("could not spawn")
+            with self.assertRaises(OSError):
+                cli.start_avd(name)
+            self.assertEqual(list(Path(temp).iterdir()), [log])
+
+    @patch.dict(os.environ, MOBILE_DEFAULT="tv", MOBILE_PORTABLE="1", MOBILE_ID="test.app")
+    @patch.object(cli, "run", side_effect=AssertionError("install sent to replacement AVD"))
+    @patch.object(cli, "output")
+    @patch.object(cli, "connections")
+    def test_reused_emulator_serial_cannot_redirect_install(self, connections, output, run):
+        serial = "emulator-5554"
+        manifest = "package: name='test.app' versionCode='1'\nlaunchable-activity: name='test.app.Main'"
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, ANDROID_HOME=temp):
+            (Path(temp) / "build-tools/37.0.0").mkdir(parents=True)
+            tv = [(serial, cli.AVDS["tv"])]
+            qa = [(serial, "QA")]
+            for args, before in ((["tv"], tv), (["-s", serial], tv), ([], tv), (["tv"], qa)):
+                with self.subTest(args=args, before=before), patch.object(cli, "start_avd", return_value=serial):
+                    connections.side_effect = [before, qa]
+                    output.side_effect = ["1", manifest]
+                    opts = cli.parse(["release", *args])
+                    self.assertEqual(cli.android_device(opts), serial)
+                    with self.assertRaises(RuntimeError):
+                        cli.launch_android("file.apk", serial, opts)
+                    run.assert_not_called()
+
+    @patch.dict(os.environ, MOBILE_DEFAULT="tv", MOBILE_PORTABLE="1", MOBILE_ID="test.app")
+    @patch.object(cli, "run")
+    @patch.object(cli, "output")
+    def test_usb_selection_and_install_skip_unrelated_emulators(self, output, run):
+        def respond(*args, **kwargs):
+            if args[1] == "devices":
+                return "emulator-5554 device\nUSB device usb:1-1\nemulator-5556 device"
+            if args[1] == "dump":
+                return "package: name='test.app' versionCode='1'\nlaunchable-activity: name='test.app.Main'"
+            if "start" in args:
+                return "Status: ok"
+            return "QA" if "emu" in args else "1"
+        output.side_effect = respond
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, ANDROID_HOME=temp):
+            (Path(temp) / "build-tools/37.0.0").mkdir(parents=True)
+            for args in (["phone"], ["-s", "USB"]):
+                with self.subTest(args=args):
+                    output.reset_mock()
+                    run.reset_mock()
+                    opts = cli.parse(["release", *args])
+                    self.assertEqual(cli.android_device(opts), "USB")
+                    with patch.object(cli.time, "sleep"), patch("builtins.print"):
+                        cli.launch_android("file.apk", "USB", opts)
+                    run.assert_called_once_with("adb", "-s", "USB", "install", "-r", "file.apk", timeout=180)
+                    self.assertEqual(sum("devices" in c.args for c in output.call_args_list), 2)
+                    self.assertEqual(sum("emu" in c.args for c in output.call_args_list), 0)
+
     @patch.dict(os.environ, MOBILE_DEFAULT="avg", MOBILE_PORTABLE="0")
     @patch.object(cli, "connections", return_value=[("emulator-5554", cli.AVDS["avg"])])
     @patch.object(cli.time, "sleep")
@@ -89,6 +163,17 @@ class Devices(unittest.TestCase):
                 cli.select_android(cli.parse(["release", *args.split()]), rows, "medium")
         with self.assertRaises(RuntimeError):
             cli.select_android(cli.parse(["debug", "phone"]), rows[:2], "medium")
+
+    def test_avd_names_cannot_impersonate_physical_transports(self):
+        serial = "emulator-5554"
+        for name in ("usb", "network"):
+            rows = [(serial, name), ("real", "usb")]
+            with self.subTest(name=name, selector="phone -s"), self.assertRaises(RuntimeError):
+                cli.select_android(cli.parse(["debug", "phone", "-s", serial]), rows, "tv")
+            with self.subTest(name=name, selector="auto"):
+                self.assertEqual(cli.select_android(cli.parse(["debug"]), rows, "tv")[0], "real")
+                self.assertEqual(cli.select_android(cli.parse(["debug"]), rows[:1], "tv"), ("", cli.AVDS["tv"]))
+            self.assertEqual(cli.select_android(cli.parse(["debug", "-s", serial]), rows, "tv")[0], serial)
 
     @patch.dict(os.environ, MOBILE_IOS_NAME="Demo", MOBILE_SIMULATOR="")
     @patch.object(cli, "phones", return_value=[("other", "localNetwork"), ("real", "wired")])

@@ -32,10 +32,16 @@ public class NtpTimestampTest {
                 fromMirroring, fromRaop);
     }
 
-    /**
-     * Anything past 2036 has the top bit of the seconds field set, so the value read as a signed
-     * long is negative. Both functions have to treat those 32 bits as unsigned.
-     */
+    @Test
+    public void audioSecondsWrapIn2036WithoutChangingTheVideoOrigin() {
+        long wrap = 0x1_0000_0000L - EPOCH_OFFSET;
+        for (long seconds : new long[]{0, wrap - 1, wrap, wrap + 1, 0xFFFF_FFFFL}) {
+            assertEquals(MirroringReceiver.ntpToMicros(ntp(seconds, 0x80000000L)),
+                    AudioControlServer.ntpToMicros(ntp(seconds + EPOCH_OFFSET, 0x80000000L)));
+        }
+    }
+
+    /** A high seconds bit makes the packed timestamp negative even before the NTP rollover. */
     @Test
     public void secondsFieldIsUnsigned() {
         long seconds1900 = 3_900_000_000L; // beyond 2^31, i.e. a negative long once shifted

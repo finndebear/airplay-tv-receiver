@@ -1,5 +1,6 @@
 package com.github.serezhka.jap2lib;
 
+import com.dd.plist.NSDictionary;
 import com.github.serezhka.jap2lib.rtsp.MediaStreamInfo;
 
 import java.io.InputStream;
@@ -88,7 +89,19 @@ public class AirPlay {
      * @return null if there's no stream info
      */
     public MediaStreamInfo rtspGetMediaStreamInfo(InputStream in) throws Exception {
-        return rtsp.getMediaStreamInfo(in);
+        return rtsp.getMediaStreamInfo(RTSP.readRequest(in));
+    }
+
+    /** Parse once and apply the streamless setup only after validating its parameters. */
+    public MediaStreamInfo rtspSetup(InputStream in) throws Exception {
+        NSDictionary request = RTSP.readRequest(in);
+        MediaStreamInfo stream = rtsp.getMediaStreamInfo(request);
+        if (stream == null) setupEncryption(request);
+        return stream;
+    }
+
+    public java.util.Set<MediaStreamInfo.StreamType> rtspTeardownStreams(InputStream in) throws Exception {
+        return RTSP.teardownStreams(in);
     }
 
     /**
@@ -97,7 +110,11 @@ public class AirPlay {
      * Retrieves encrypted EAS key and IV
      */
     public void rtspSetupEncryption(InputStream in) throws Exception {
-        rtsp.setup(in);
+        setupEncryption(RTSP.readRequest(in));
+    }
+
+    private void setupEncryption(NSDictionary request) {
+        rtsp.setup(request);
         cachedAesKey = null;
         fairPlayAudioDecryptor = null;
         fairPlayVideoDecryptor = null;
@@ -110,6 +127,8 @@ public class AirPlay {
      */
     public void rtspSetupVideo(OutputStream out, int videoDataPort, int videoEventPort, int videoTimingPort) throws Exception {
         rtsp.setupVideo(out, videoDataPort, videoEventPort, videoTimingPort);
+        // The old reader has stopped. A replacement video stream has its own byte position.
+        fairPlayVideoDecryptor = null;
     }
 
     /**

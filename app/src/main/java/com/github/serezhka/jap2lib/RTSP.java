@@ -13,7 +13,8 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.util.HashMap;
+import java.util.EnumSet;
+import java.util.Map;
 
 class RTSP {
 
@@ -24,71 +25,72 @@ class RTSP {
     private byte[] eiv;
     private byte[] shk; // Session key for ChaCha20-Poly1305 (AP2 mode)
 
-    MediaStreamInfo getMediaStreamInfo(InputStream rtspSetupPayload) throws Exception {
-        NSDictionary rtspSetup = (NSDictionary) BinaryPropertyListParser.parse(rtspSetupPayload);
-
-
-        if (rtspSetup.containsKey("streams")) {
-            // assume one stream info per RTSP SETUP request
-            HashMap stream = (HashMap) ((Object[]) rtspSetup.get("streams").toJavaObject())[0];
-            int type = (int) stream.get("type");
-            switch (type) {
-
-                // video
-                case 110:
-                    if (stream.containsKey("streamConnectionID")) {
-                        streamConnectionID = Long.toUnsignedString((long) stream.get("streamConnectionID"));
-                    }
-                    return new VideoStreamInfo(streamConnectionID);
-
-                // audio
-                case 96:
-                case 103:
-                    AudioStreamInfo.AudioStreamInfoBuilder builder = new AudioStreamInfo.AudioStreamInfoBuilder();
-                    // Log all stream keys for debugging
-                    log.info("Audio stream keys: " + stream.keySet());
-                    if (stream.containsKey("ct")) {
-                        int compressionType = (int) stream.get("ct");
-                        builder.compressionType(AudioStreamInfo.CompressionType.fromCode(compressionType));
-                    }
-                    if (stream.containsKey("audioFormat")) {
-                        long audioFormatCode = ((Number) stream.get("audioFormat")).longValue();
-                        builder.audioFormat(AudioStreamInfo.AudioFormat.fromCode(audioFormatCode));
-                    }
-                    if (stream.containsKey("spf")) {
-                        int samplesPerFrame = (int) stream.get("spf");
-                        builder.samplesPerFrame(samplesPerFrame);
-                    }
-                    // Parse shk (ChaCha20-Poly1305 session key)
-                    if (stream.containsKey("shk")) {
-                        Object shkObj = stream.get("shk");
-                        if (shkObj instanceof byte[]) {
-                            shk = (byte[]) shkObj;
-                        } else if (shkObj instanceof com.dd.plist.NSObject) {
-                            shk = (byte[]) ((com.dd.plist.NSObject) shkObj).toJavaObject();
-                        }
-                    } else {
-                        log.warn("No shk in audio stream plist!");
-                    }
-                    return builder.build();
-
-                default:
-                    log.error("Unknown stream type: {}", type);
-            }
-        }
-        return null;
+    static NSDictionary readRequest(InputStream in) throws Exception {
+        return (NSDictionary) BinaryPropertyListParser.parse(in);
     }
 
-    void setup(InputStream in) throws Exception {
-        NSDictionary request = (NSDictionary) BinaryPropertyListParser.parse(in);
+    private static MediaStreamInfo.StreamType streamType(Map<?, ?> stream) {
+        switch ((int) stream.get("type")) {
+            case 110: return MediaStreamInfo.StreamType.VIDEO;
+            case 96:
+            case 103: return MediaStreamInfo.StreamType.AUDIO;
+            default: throw new IllegalArgumentException("Unsupported stream type");
+        }
+    }
 
-        if (request.containsKey("ekey")) {
-            encryptedAESKey = (byte[]) request.get("ekey").toJavaObject();
+    // TEARDOWN can name both streams and must never mutate the current SETUP.
+    static EnumSet<MediaStreamInfo.StreamType> teardownStreams(InputStream in) throws Exception {
+        NSDictionary request = readRequest(in);
+        EnumSet<MediaStreamInfo.StreamType> types = EnumSet.noneOf(MediaStreamInfo.StreamType.class);
+        if (request.containsKey("streams")) {
+            for (Object stream : (Object[]) request.get("streams").toJavaObject()) {
+                types.add(streamType((Map<?, ?>) stream));
+            }
+        }
+        return types.isEmpty() ? EnumSet.allOf(MediaStreamInfo.StreamType.class) : types;
+    }
+
+    MediaStreamInfo getMediaStreamInfo(NSDictionary request) {
+        if (!request.containsKey("streams")) return null;
+        // The sender negotiates one stream per SETUP.
+        Map<?, ?> stream = (Map<?, ?>) ((Object[]) request.get("streams").toJavaObject())[0];
+        if (streamType(stream) == MediaStreamInfo.StreamType.VIDEO) {
+            if (stream.containsKey("streamConnectionID")) {
+                // dd-plist selects Integer or Long according to the value.
+                Number id = (Number) stream.get("streamConnectionID");
+                streamConnectionID = Long.toUnsignedString(id.longValue());
+            }
+            return new VideoStreamInfo(streamConnectionID);
         }
 
-        if (request.containsKey("eiv")) {
-            eiv = (byte[]) request.get("eiv").toJavaObject();
+        AudioStreamInfo.AudioStreamInfoBuilder builder = new AudioStreamInfo.AudioStreamInfoBuilder();
+        if (stream.containsKey("ct")) {
+            builder.compressionType(AudioStreamInfo.CompressionType.fromCode((int) stream.get("ct")));
         }
+        if (stream.containsKey("audioFormat")) {
+            long code = ((Number) stream.get("audioFormat")).longValue();
+            builder.audioFormat(AudioStreamInfo.AudioFormat.fromCode(code));
+        }
+        if (stream.containsKey("spf")) builder.samplesPerFrame((int) stream.get("spf"));
+        Object value = stream.get("shk");
+        if (value instanceof byte[]) {
+            shk = (byte[]) value;
+        } else if (value instanceof com.dd.plist.NSObject) {
+            shk = (byte[]) ((com.dd.plist.NSObject) value).toJavaObject();
+        } else if (value == null) {
+            log.warn("No shk in audio stream plist!");
+        }
+        return builder.build();
+    }
+
+    void setup(NSDictionary request) {
+        if (!request.containsKey("ekey") && !request.containsKey("eiv")) {
+            throw new IllegalArgumentException("Missing setup parameters");
+        }
+        byte[] key = request.containsKey("ekey") ? (byte[]) request.get("ekey").toJavaObject() : encryptedAESKey;
+        byte[] iv = request.containsKey("eiv") ? (byte[]) request.get("eiv").toJavaObject() : eiv;
+        encryptedAESKey = key;
+        eiv = iv;
     }
 
     void setupVideo(OutputStream out, int videoDataPort, int videoEventPort, int videoTimingPort) throws IOException {

@@ -46,8 +46,18 @@ The application lives in [app/src/main](app/src/main). Java classes below are in
 | H.264 and surface lifecycle | `server/MirroringReceiver`, `VideoHolder`, `VideoDecoderSession`, `AndroidVideoCodec` |
 | AAC-ELD, output buffer and timing | `server/AudioReceiver`, `server/AudioControlServer`, `AudioOutput`, `AudioPlayer`, `AudioReserve`, `AvSync` |
 | Packaging and dependencies | [app/build.gradle](app/build.gradle), [R8 rules](app/proguard-rules.pro), [third-party notices](THIRD_PARTY_NOTICES.md) |
+| Device selection, local builds, APK checks | [run.sh](run.sh), [mobile_runner.py](scripts/mobile_runner.py), [build.sh](scripts/build.sh), [check.sh](scripts/check.sh) |
+| Startup measurements | `-PmeasureStartup` in [settings.gradle](settings.gradle) and [app/build.gradle](app/build.gradle), [FrameBenchmarkActivity](app/src/benchmark/), [StartupBenchmark](macrobenchmark/src/main/), [ART profile](app/src/main/baseline-prof.txt) |
 
-Keep the receiver AirPlay-only. One control connection owns the screen and sound. Preserve Bonjour discovery, black letterboxing, D-pad controls, hardware H.264 on SurfaceView and AAC-ELD through AudioTrack. The advertised maximum is 1080p60. In Minimum delay mode video must never wait for audio. Keep release logging at warning/error level. Keep the optional [startup benchmark](README.md#startup-benchmark) out of production.
+Keep the receiver AirPlay-only. One control connection owns the screen and sound. Preserve Bonjour discovery, black letterboxing, D-pad controls, hardware H.264 on SurfaceView and AAC-ELD through AudioTrack. The advertised maximum is 1080p60. In Minimum delay mode video must never wait for audio. Keep release logging at warning/error level or quieter for distribution. The diagnostic `./run.sh release` explicitly enables INFO with `-PairelInfo=true`. Direct Gradle release and wrapper production use [production.pro](app/production.pro). Keep the optional [startup benchmark](README.md#startup-benchmark) out of production.
+
+### Ownership and recovery
+
+- `ReceiverSettings` owns the shared preferences used by the activity, service and boot receiver. Preserve manual stop across boot and foreground retries. Keep outstanding approval across activity replacement and accept only the current, unexpired offer. Preserve the identity file format and explicit reset on read failure. Check `ReceiverSettingsTest` and `PairingCompatibilityTest`.
+- `ReceiverManager` serializes server updates and close across service instances. Coalesce network, wake and start events. A running task can survive cancellation, so it must never clear a newer refresh or start a parallel retry chain. Keep discovery restart separate from media teardown after standby. Check `ReceiverManagerTest` and `AirPlayServerStandbyTest`.
+- `RtspControlServer` serializes ownership on the session executor. Return busy before prompting another sender. Bind before replying, release an idle claim after failed SETUP, and end only the named streams on partial TEARDOWN. Late reader callbacks must match both owner and receiver. Keep plist handling in `jap2lib` and check `RtspSetupTest`, `SessionLifecycleTest` and `TransportRecoveryTest`.
+- The activity owns the surface. The video stream owns the codec. Preserve reference pictures and the 40-frame / 8 MiB queue bound, release outside the queue lock and ignore callbacks from replaced codecs. Use `VideoLatencyTest` and `BackgroundAudioTest` for recovery and HOME.
+- Validate RTP before recording duplicates. Keep reorder, concealment and queued PCM within one flush generation and in sample order. Drained workers block until input or stop. Preserve deadlines for reordering, codec output and short sounds. Preserve gain on FLUSH and reset it on session end. Check `AudioPacketTest`, `AudioGapTest`, `AudioFlushTest`, `AudioPlayerTest` and both timestamp conversions in `NtpTimestampTest`.
 
 ## Check the change
 
@@ -62,6 +72,10 @@ git diff --check
 For example, target the single-session tests with `./gradlew testDebugUnitTest --tests '*SessionLifecycleTest'`. The [CI workflow](.github/workflows/android.yml) also runs a separate smoke test on a disposable Android 17 emulator.
 
 For receiver changes, check busy responses, disconnect, reconnect, HOME and resume. For timing changes use the authorized TV selected by `adb -s`, moving Mac content and continuous sound. Compare early and late [diagnostics](README.md#diagnostics). Report drops, underruns, concealment and queue growth. Separate decoder timing from physical cursor delay. State which checks actually ran.
+
+Run `python3 -B -m unittest discover -s scripts` from the root for launcher changes. The Android-only wrapper builds a portable APK. Preserve the selected device across the build and never uninstall on failed upgrade. Keep `receiverDependencies` and the checked APK together when validating the license inventory.
+
+When ownership, variants or checks change, reconcile these rules with the source and tests. The local [review state](docs/review/STATE.md) and [decision history](docs/review/HISTORY.md) record measured results and remaining device checks when available.
 
 ## Integrate and deliver
 

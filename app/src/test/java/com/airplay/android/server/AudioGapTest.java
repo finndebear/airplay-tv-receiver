@@ -48,4 +48,45 @@ public class AudioGapTest {
         receiver.concealGap(1, 240);
         assertEquals(0xffffff10L, value(queue(receiver).remove(), "rtpTime"));
     }
+
+    private void pendingInput(AudioReceiver receiver) throws Exception {
+        Field outstanding = AudioReceiver.class.getDeclaredField("outstanding");
+        outstanding.setAccessible(true);
+        outstanding.setInt(receiver, 1);
+    }
+
+    private void output(AudioReceiver receiver, long rtp) throws Exception {
+        Class<?> frame = Class.forName(AudioReceiver.class.getName() + "$PcmFrame");
+        var ctor = frame.getDeclaredConstructor(byte[].class, long.class, int.class);
+        ctor.setAccessible(true);
+        var push = AudioReceiver.class.getDeclaredMethod("pushToPlaybackQueue", frame);
+        push.setAccessible(true);
+        push.invoke(receiver, ctor.newInstance(new byte[960], rtp, 0));
+    }
+
+    @Test public void silenceFollowsEarlierCodecOutputEvenAcrossWrapAndMultipleGaps() throws Exception {
+        AudioReceiver receiver = receiver(1);
+        pendingInput(receiver);
+        receiver.concealGap(1, 0);
+        receiver.concealGap(1, 960);
+        BlockingQueue<?> pcm = queue(receiver);
+        assertTrue(pcm.isEmpty());
+        output(receiver, 0xfffffc40L);
+        output(receiver, 0);
+        output(receiver, 960);
+        for (long rtp : new long[]{0xfffffc40L, 0xfffffe20L, 0L, 480L, 960L}) {
+            assertEquals(rtp, value(pcm.remove(), "rtpTime"));
+        }
+        assertTrue(pcm.isEmpty());
+    }
+
+    @Test public void flushForgetsDelayedSilenceEvenIfRtpIsReused() throws Exception {
+        AudioReceiver receiver = receiver(1);
+        pendingInput(receiver);
+        receiver.concealGap(1, 960);
+        receiver.flush();
+        output(receiver, 960);
+        assertEquals(1, queue(receiver).size());
+        assertEquals(960L, value(queue(receiver).remove(), "rtpTime"));
+    }
 }

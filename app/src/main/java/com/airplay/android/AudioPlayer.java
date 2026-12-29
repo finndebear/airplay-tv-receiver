@@ -24,6 +24,8 @@ public class AudioPlayer {
     private static final int TARGET_BUFFER_MS = 200;
     private static final int MAX_BUFFER_MS = 240;
     private static final long MAX_WRITE_WAIT_NS = 250_000_000L;
+    /** Idle time after which the playback worker may complete a short sound with silence. */
+    public static final long SHORT_SOUND_DELAY_NS = 220_000_000L;
 
     private AudioTrack audioTrack;
     private int minBufferFrames;
@@ -131,7 +133,7 @@ public class AudioPlayer {
     /** Old mixers can require a full ring even after play(). Complete a lone sound with silence. */
     synchronized void startShortSound() {
         if (audioTrack == null || playbackStarted || framesWritten == prefillStartFrame
-                || clock.getAsLong() - lastPcmNs < 220_000_000L) return;
+                || clock.getAsLong() - lastPcmNs < SHORT_SOUND_DELAY_NS) return;
         int missing = (int) (startFrames - (framesWritten - prefillStartFrame));
         if (missing > 0) writeAll(audioTrack, new byte[missing * bytesPerFrame], -1);
         if (!playbackStarted) startPlayback(audioTrack);

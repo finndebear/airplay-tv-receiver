@@ -52,6 +52,7 @@ public class AirPlayService extends Service {
 
     public static void requestStop(Context ctx) {
         ReceiverSettings.prefs(ctx).edit().putBoolean("stopped", true).apply();
+        readiness = null;
         ctx.stopService(new Intent(ctx, AirPlayService.class));
     }
 
@@ -114,7 +115,7 @@ public class AirPlayService extends Service {
     private volatile boolean destroyed;
 
     private void reportState(String state) {
-        if (destroyed) return;
+        if (destroyed || ReceiverSettings.stopped(this)) return;
         readiness = state;
         updateNotification(state);
         sendBroadcast(new Intent(ACTION_STATE).setPackage(getPackageName()).putExtra("state", state));
@@ -156,7 +157,8 @@ public class AirPlayService extends Service {
         super.onCreate();
         createNotificationChannel();
         ReceiverSettings.cleanTrustedSenders(this);
-        manager = new ReceiverManager(this, new VideoCallback(), this::reportState);
+        // Publish on the service thread so destruction cannot race the notification.
+        manager = new ReceiverManager(this, new VideoCallback(), state -> main.post(() -> reportState(state)));
         registerNetworkCallback();
         registerWakeReceiver();
     }
@@ -402,13 +404,15 @@ public class AirPlayService extends Service {
 
         @Override
         public void onVideoFormat(int width, int height) {
+            // Apply geometry to this stream before lock acquisition or UI launch can
+            // outlive the reader's bounded shutdown wait.
+            VideoHolder.onVideoFormat(width, height);
             Log.i("AirPlayService", "Video format: " + width + "x" + height);
             mediaState(true, true);
             // A mirror session produces frames whether or not the UI is up; if the sender
             // started while the app was buried, pull the main screen forward (overlay
             // permission) or offer a notification to open it
             launchUi(getString(R.string.status_connected));
-            VideoHolder.onVideoFormat(width, height);
         }
 
         @Override

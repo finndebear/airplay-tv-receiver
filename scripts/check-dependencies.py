@@ -11,11 +11,17 @@ import xml.etree.ElementTree as ET
 from zipfile import ZipFile
 
 
-def licenses(group, name, version):
+def licenses(group, name, version, resolved=None):
     """Resolve declarations from the POM Gradle fetched, including inherited licenses."""
     cache = Path(os.environ.get('GRADLE_USER_HOME', Path.home() / '.gradle'))
+    if resolved is None:
+        resolved = {}
     seen = set()
+    entries = []
     while (group, name, version) not in seen:
+        if (group, name, version) in resolved:
+            entries = resolved[group, name, version]
+            break
         seen.add((group, name, version))
         if not all(re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.+-]*', s) for s in (group, name, version)):
             break
@@ -24,7 +30,6 @@ def licenses(group, name, version):
         if len(paths) != 1:
             raise ValueError(f'Expected one Gradle POM for {group}:{name}:{version}, found {len(paths)}')
         root = ET.parse(paths[0])
-        entries = []
         for item in root.findall('./{*}licenses/{*}license'):
             label = item.findtext('{*}name', '').strip()
             if not label:
@@ -35,18 +40,23 @@ def licenses(group, name, version):
                 declaration['url'] = url
             entries.append(dict(license=declaration))
         if entries:
-            return entries
+            break
         group, name, version = (root.findtext('./{*}parent/{*}' + k, '').strip()
                                 for k in ('groupId', 'artifactId', 'version'))
-    raise ValueError(f'No license declared in POM chain: {sorted(seen)}')
+    if not entries:
+        raise ValueError(f'No license declared in POM chain: {sorted(seen)}')
+    for coordinate in seen:
+        resolved[coordinate] = entries
+    return entries
 
 
 def inventory(apk, coordinates):
     components, queries = [], []
+    resolved = {}
     for line in coordinates.read_text().splitlines():
         group, name, version = line.split(':')
         components.append(dict(type='library', group=group, name=name, version=version,
-                               licenses=licenses(group, name, version),
+                               licenses=licenses(group, name, version, resolved),
                                purl=f'pkg:maven/{group}/{name}@{version}'))
         queries.append(dict(package=dict(ecosystem='Maven', name=f'{group}:{name}'), version=version))
     with ZipFile(apk) as archive:

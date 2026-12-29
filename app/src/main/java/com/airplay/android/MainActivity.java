@@ -40,13 +40,22 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
     private TextView ipText;
     private boolean serverRunning = false;
     private androidx.appcompat.app.AlertDialog approvalDialog;
+    private Approval shownApproval;
 
     private void showApproval() {
+        if (!serverRunning || !AirPlayService.visible || isDestroyed()) return;
         Approval pending = Approval.current();
-        if (!AirPlayService.visible || pending == null || approvalDialog != null) return;
+        // The handler's uptime clock pauses during sleep. The offer's expiry does not.
+        if (approvalDialog != null) {
+            if (pending == shownApproval) return;
+            approvalDialog.dismiss();
+        }
+        if (pending == null) return;
+        shownApproval = pending;
         String id = pending.identity;
         approvalDialog = new androidx.appcompat.app.AlertDialog.Builder(this).setTitle(R.string.allow_sender)
                 .setMessage(getString(R.string.approve_details, pending.address, id.substring(0, Math.min(12, id.length()))))
+                .setOnCancelListener(dialog -> Approval.consume(pending))
                 .setNegativeButton(R.string.deny, (dialog, which) -> Approval.consume(pending))
                 .setPositiveButton(R.string.allow, (dialog, which) -> {
                     if (!Approval.consume(pending)) return;
@@ -54,15 +63,24 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
                     java.util.Set<String> trusted = new java.util.HashSet<>(prefs.getStringSet("trusted", java.util.Collections.emptySet()));
                     trusted.add(id);
                     prefs.edit().putStringSet("trusted", trusted).apply();
-                }).setOnDismissListener(dialog -> approvalDialog = null).show();
+                }).show();
         androidx.appcompat.app.AlertDialog prompt = approvalDialog;
-        mainHandler.postDelayed(prompt::dismiss, Math.max(0, pending.expires - android.os.SystemClock.elapsedRealtime()));
+        Runnable dismiss = prompt::dismiss;
+        prompt.setOnDismissListener(dialog -> {
+            mainHandler.removeCallbacks(dismiss);
+            if (approvalDialog == prompt) {
+                approvalDialog = null;
+                shownApproval = null;
+            }
+        });
+        mainHandler.postDelayed(dismiss, Math.max(0, pending.expires - android.os.SystemClock.elapsedRealtime()));
     }
 
     private final android.content.BroadcastReceiver stateReceiver = new android.content.BroadcastReceiver() {
         @Override public void onReceive(android.content.Context context, Intent intent) {
             showApproval();
-            if (videoWidth == 0 && intent.hasExtra("state")) statusText.setText(intent.getStringExtra("state"));
+            if (!serverRunning || !intent.hasExtra("state")) return;
+            updateStatus();
             displayIpAddress();
         }
     };
@@ -143,7 +161,6 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
 
         ContextCompat.registerReceiver(this, stateReceiver,
                 new android.content.IntentFilter(AirPlayService.ACTION_STATE), ContextCompat.RECEIVER_NOT_EXPORTED);
-        displayIpAddress();
     }
 
     /**
@@ -154,6 +171,7 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
         super.onStart();
         AirPlayService.visible = true;
         if (!ReceiverSettings.canReceive(this)) {
+            displayIpAddress();
             statusText.setText(R.string.need_lan);
             if (!ReceiverSettings.prefs(this).getBoolean("asked_lan", false)) requestLan();
             return;
@@ -163,11 +181,10 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
             AirPlayService.start(this);
             markServerRunningUi();
         } else {
-            serverRunning = AirPlayService.isRunning();
-            btnToggle.setText(getString(serverRunning
-                    ? R.string.btn_stop : R.string.btn_start));
-            statusText.setText(getString(serverRunning
-                    ? R.string.status_running : R.string.status_idle));
+            serverRunning = false;
+            btnToggle.setText(R.string.btn_start);
+            updateStatus();
+            displayIpAddress();
         }
     }
 
@@ -221,8 +238,15 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
         background.setVisibility(View.VISIBLE);
         controls.removeCallbacks(hideControls);
         controls.setVisibility(View.VISIBLE);
-        statusText.setText(serverRunning ? getString(R.string.status_running)
-                : getString(R.string.status_idle));
+        updateStatus();
+    }
+
+    private void updateStatus() {
+        if (videoWidth != 0) return;
+        String state = AirPlayService.readiness;
+        if (!ReceiverSettings.canReceive(this)) statusText.setText(R.string.need_lan);
+        else if (!serverRunning) statusText.setText(R.string.status_idle);
+        else statusText.setText(state == null ? getString(R.string.starting) : state);
     }
 
     /**
@@ -403,7 +427,7 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
     private void markServerRunningUi() {
         serverRunning = true;
         btnToggle.setText(R.string.btn_stop);
-        statusText.setText(AirPlayService.readiness == null ? getString(R.string.starting) : AirPlayService.readiness);
+        updateStatus();
         displayIpAddress();
     }
 
@@ -449,6 +473,6 @@ public class MainActivity extends AppCompatActivity implements SurfaceHolder.Cal
         unregisterReceiver(stateReceiver);
         VideoHolder.clearVideoSizeListener(sizeListener);
         controls.removeCallbacks(hideControls);
-        mainHandler.removeCallbacks(serviceGuard);
+        mainHandler.removeCallbacksAndMessages(null);
     }
 }

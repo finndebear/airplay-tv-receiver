@@ -25,6 +25,7 @@ final class ReceiverManager {
     private InetAddress address;
     private String name;
     private ScheduledFuture<?> pending;
+    private long revision;
     private volatile boolean closed;
 
     ReceiverManager(Context context, VideoCallbackInterface callback, java.util.function.Consumer<String> status) {
@@ -49,15 +50,27 @@ final class ReceiverManager {
     synchronized void refresh() {
         if (closed) return;
         if (pending != null) pending.cancel(false);
-        pending = WORK.schedule(this::update, 250, TimeUnit.MILLISECONDS);
+        schedule(250);
     }
 
     private synchronized void retry() {
-        if (!closed && pending == null) pending = WORK.schedule(this::update, 15, TimeUnit.SECONDS);
+        if (!closed && pending == null) schedule(15_000);
+    }
+
+    // Called with this monitor held. cancel(false) cannot stop an already dispatched task
+    // waiting for the same monitor. Only the latest request may clear the pending slot.
+    private void schedule(long delayMs) {
+        long request = ++revision;
+        pending = WORK.schedule(() -> {
+            synchronized (this) {
+                if (closed || request != revision) return;
+                pending = null;
+            }
+            update();
+        }, delayMs, TimeUnit.MILLISECONDS);
     }
 
     private void update() {
-        synchronized (this) { pending = null; }
         if (closed || ReceiverSettings.stopped(app) || !ReceiverSettings.canReceive(app)) return;
         InetAddress next;
         try { next = lan(app); }

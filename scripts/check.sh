@@ -14,6 +14,7 @@ if [[ ! -x "$tools/dexdump" || ! -f "$ANDROID_HOME/platforms/android-37.0/androi
     exit 1
 fi
 
+python3 -B -m unittest discover -s scripts
 ./gradlew testDebugUnitTest lintRelease assembleRelease receiverDependencies --no-daemon
 
 # Use the output selected by Gradle, even if a stale APK from another build exists.

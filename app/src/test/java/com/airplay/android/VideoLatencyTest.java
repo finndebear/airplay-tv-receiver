@@ -21,12 +21,14 @@ public class VideoLatencyTest {
         Runnable timer;
         long delayMs;
         int closed, released;
-        boolean reject;
+        boolean reject, rejectSurface;
 
         public void start() {}
         public String getName() { return "fake"; }
         public String tuning() { return "standard"; }
-        public void setOutputSurface(Surface surface) {}
+        public void setOutputSurface(Surface surface) {
+            if (rejectSurface) throw new IllegalStateException("surface unavailable");
+        }
         public ByteBuffer getInputBuffer(int index) { return ByteBuffer.allocate(128); }
         public void submit(int index, int size, long pts) {
             if (reject) throw new IllegalStateException("stopped");
@@ -143,6 +145,51 @@ public class VideoLatencyTest {
     @Test public void brokenReferenceChainRequiresNewKeyframe() {
         session.codecFailed(codec);
         assertThrows(IllegalStateException.class, () -> session.onVideoData(DELTA, 12));
+    }
+
+    @Test public void failedStartupRetriesOnIdrAndSignalsPersistentFailure() {
+        int[] attempts = {0};
+        VideoDecoderSession retry = new VideoDecoderSession(() -> now, (owner, w, h, surface) -> {
+            if (++attempts[0] == 1) throw new IllegalStateException("codec busy");
+            return codec = new Codec();
+        });
+        VideoDecoderSession unavailable = new VideoDecoderSession(() -> now, (owner, w, h, surface) -> {
+            throw new IllegalStateException("no codec");
+        });
+        try {
+            retry.onSpsPpsData(CONFIG);
+            retry.onVideoData(IDR, 10);
+            assertEquals(2, attempts[0]);
+            retry.inputAvailable(codec, 0);
+            retry.inputAvailable(codec, 1);
+            assertEquals(List.of(0L, 1_000_000L), codec.timestamps);
+
+            unavailable.onSpsPpsData(CONFIG);
+            assertThrows(IllegalStateException.class, () -> unavailable.onVideoData(IDR, 10));
+        } finally {
+            retry.close();
+            unavailable.close();
+        }
+    }
+
+    @Test public void failedSurfaceSwapRetiresCodecAndWaitsForIdrBeforeRebuilding() {
+        Codec old = codec;
+        List<Integer> widths = new ArrayList<>();
+        session.setVideoSizeListener((width, height) -> widths.add(width));
+        session.outputSize(old, 1280, 720);
+        old.rejectSurface = true;
+        session.setSurface(new Surface((android.graphics.SurfaceTexture) null));
+        assertSame(old, codec);
+        assertEquals(1, old.closed);
+        session.inputAvailable(old, 0);
+        session.onVideoData(IDR, 10);
+        assertNotSame(old, codec);
+        session.inputAvailable(codec, 0);
+        session.inputAvailable(codec, 1);
+        session.outputSize(codec, 1280, 720);
+        assertEquals(List.of(1280, 1280), widths);
+        assertEquals(List.of(0L, 1_000_000L), codec.timestamps);
+        assertEquals(1, old.closed);
     }
 
     @Test public void oversizedPictureCannotKeepTheReaderBlocked() {

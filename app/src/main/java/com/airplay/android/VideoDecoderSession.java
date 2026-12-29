@@ -162,12 +162,12 @@ final class VideoDecoderSession {
 
     public void setSurface(Surface surface) {
         synchronized (lifecycleLock) {
-            byte[] params;
+            VideoCodec previous;
             synchronized (lock) {
                 if (closed || surface == sSurface) return;
                 sSurface = surface;
-                params = sSpsPps;
-                if (sDecoder != null && !sNeedsRestart) {
+                if (sDecoder == null) return;
+                if (!sNeedsRestart) {
                     try {
                         sDecoder.setOutputSurface(surface);
                         if (surface != null) notifyVideoSize(sVideoWidth > 0 ? sVideoWidth : sHeaderWidth,
@@ -175,11 +175,20 @@ final class VideoDecoderSession {
                         return;
                     } catch (RuntimeException incompatible) {
                         Log.w(TAG, "Cannot switch decoder surface", incompatible);
-                        reconnect = true;
+                        codecFailed(sDecoder);
                     }
                 }
+                // Release the old surface now. Only the reader can tell whether the next
+                // picture is an IDR suitable for rebuilding the reference chain.
+                previous = sDecoder;
+                resetDecodeStateLocked();
+                sDecoder = null;
+                sNeedsRestart = true;
+                // HOME restores the idle cover. The replacement must announce its
+                // first output size even when it matches the previous surface.
+                sVideoWidth = sVideoHeight = 0;
             }
-            if (params != null) startDecoder(params);
+            previous.close();
         }
     }
 
@@ -232,6 +241,7 @@ final class VideoDecoderSession {
                 synchronized (lock) {
                     resetDecodeStateLocked();
                     sDecoder = null;
+                    sNeedsRestart = true;
                 }
                 if (decoder != null) decoder.close();
                 Log.e(TAG, "Failed to start decoder", failure);

@@ -4,6 +4,7 @@ import android.media.MediaCodec;
 import android.media.MediaFormat;
 import android.util.Log;
 
+import com.airplay.android.AudioPlayer;
 import com.airplay.android.VideoCallbackInterface;
 import com.github.serezhka.jap2lib.AirPlay;
 
@@ -12,6 +13,7 @@ import java.net.DatagramSocket;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.net.InetAddress;
+import java.util.ArrayDeque;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
@@ -80,11 +82,11 @@ public class AudioReceiver implements Runnable {
     private int port;
     private MediaCodec decoder;
     private boolean decoderStarted = false;
-    private Thread playbackThread;
+    private volatile Thread playbackThread;
     private final Object playbackLock = new Object();
     private final RtpPacketHistory packetHistory = new RtpPacketHistory();
     private volatile long receiveDuplicates;
-    private Thread decodeThread;
+    private volatile Thread decodeThread;
     private volatile int generation;
     private final ArrayBlockingQueue<EncodedFrame> encodedQueue = new ArrayBlockingQueue<>(32);
     private static final class EncodedFrame {
@@ -99,6 +101,13 @@ public class AudioReceiver implements Runnable {
 
     // PCM playback queue (decouples receive/decode from playback)
     private final ArrayBlockingQueue<PcmFrame> pcmQueue = new ArrayBlockingQueue<>(QUEUE_MAX_FRAMES);
+    private final ArrayDeque<Gap> pendingGaps = new ArrayDeque<>();
+
+    private static final class Gap {
+        final int packets;
+        final long nextRtp;
+        Gap(int packets, long nextRtp) { this.packets = packets; this.nextRtp = nextRtp; }
+    }
 
     private byte[] take(ArrayBlockingQueue<byte[]> pool, int size) {
         byte[] bytes = pool.poll();
@@ -178,25 +187,16 @@ public class AudioReceiver implements Runnable {
                 // Everything on this port gets decrypted and handed to the AAC decoder, so what
                 // is not audio has to be turned away here: a stray packet decrypts to noise and
                 // the decoder carries that noise into the frames around it.
-                if ((data[0] & 0xFF) != 0x80) continue;
-                int payloadType = data[1] & 0x7F;
-                int rtp = 0;
-                if (payloadType == TYPE_RESEND) {
-                    rtp = 4; // the original packet begins after the resend header
-                } else if (payloadType != TYPE_AUDIO) {
-                    continue;
-                }
-                if (pktLen < rtp + 16) continue;
+                int rtp = (data[1] & 0x7F) == TYPE_RESEND ? 4 : 0;
+                if (rtp != 0 && (data[0] & 0xFF) != 0x80) continue;
+                // Reject short payloads (including four-byte keepalives) and malformed
+                // retransmissions before their sequence number can suppress a valid copy.
+                int length = pktLen - rtp - 12;
+                if (length <= 4 || (data[rtp] & 0xFF) != 0x80 || (data[rtp + 1] & 0x7F) != TYPE_AUDIO) continue;
 
                 int seqnum = ((data[rtp + 2] & 0xFF) << 8) | (data[rtp + 3] & 0xFF);
                 long rtpTime = ((data[rtp + 4] & 0xFFL) << 24) | ((data[rtp + 5] & 0xFFL) << 16)
                         | ((data[rtp + 6] & 0xFFL) << 8) | (data[rtp + 7] & 0xFFL);
-
-                // Keepalive filter (reference: raop_buffer.c)
-                if (pktLen == rtp + 16 && data[rtp + 12] == 0x00 && data[rtp + 13] == 0x68
-                        && data[rtp + 14] == 0x34 && data[rtp + 15] == 0x00) {
-                    continue;
-                }
 
                 try {
                     // Strip RTP header
@@ -217,8 +217,6 @@ public class AudioReceiver implements Runnable {
                         if (gap > 60_000_000L) arrivalGapsOver60Ms++;
                     }
                     lastUniquePacketNs = arrivalNs;
-                    int length = pktLen - rtp - 12;
-                    if (length <= 4) continue;
                     byte[] payload = take(encodedPool, 4096);
                     System.arraycopy(data, rtp + 12, payload, 0, length);
                     try {
@@ -257,6 +255,7 @@ public class AudioReceiver implements Runnable {
         while ((encoded = encodedQueue.poll()) != null) encodedPool.offer(encoded.bytes);
         PcmFrame pcm;
         while ((pcm = pcmQueue.poll()) != null) recycle(pcm);
+        pendingGaps.clear();
         outstanding = 0;
         try {
             if (decoderStarted) decoder.flush();
@@ -289,9 +288,14 @@ public class AudioReceiver implements Runnable {
     private void playbackLoop() {
         android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO);
         Log.i(TAG, "Playback thread started");
+        boolean checkShortSound = false;
         while (!stopping && !Thread.currentThread().isInterrupted()) {
             try {
-                PcmFrame frame = pcmQueue.poll(55, TimeUnit.MILLISECONDS);
+                // One deadline after the last packet. stop() interrupts a drained worker.
+                PcmFrame frame = checkShortSound
+                        ? pcmQueue.poll(AudioPlayer.SHORT_SOUND_DELAY_NS, TimeUnit.NANOSECONDS)
+                        : pcmQueue.take();
+                checkShortSound = frame != null;
                 if (frame != null) {
                     try { deliverPcm(frame); } finally { recycle(frame); }
                 } else synchronized (playbackLock) {
@@ -319,6 +323,13 @@ public class AudioReceiver implements Runnable {
      * Push PCM to playback queue (non-blocking, drops oldest if full like reference)
      */
     private void pushToPlaybackQueue(PcmFrame frame) {
+        while (!pendingGaps.isEmpty()) {
+            Gap gap = pendingGaps.peekFirst();
+            int delta = (int) (frame.rtpTime - gap.nextRtp); // RTP wraps at 32 bits.
+            if (delta < 0) break;
+            pendingGaps.removeFirst();
+            if (delta == 0) enqueueSilence(gap.packets, gap.nextRtp);
+        }
         if (!pcmQueue.offer(frame)) {
             // Queue full - drop oldest frame (like reference AUDIO_QUEUE_MAX_FRAMES limit)
             pcmDrops++;
@@ -336,7 +347,8 @@ public class AudioReceiver implements Runnable {
             while (!stopping) {
                 long wait = deadline == 0 ? 50_000_000L : Math.max(0, deadline - System.nanoTime());
                 if (outstanding > 0 && System.nanoTime() < drainUntil) wait = Math.min(wait, 2_000_000L);
-                EncodedFrame incoming = encodedQueue.poll(wait, TimeUnit.NANOSECONDS);
+                EncodedFrame incoming = deadline == 0 && outstanding == 0
+                        ? encodedQueue.take() : encodedQueue.poll(wait, TimeUnit.NANOSECONDS);
                 synchronized (this) {
                     if (stopping) break;
                     if (epoch != generation) {
@@ -395,6 +407,17 @@ public class AudioReceiver implements Runnable {
     /** Preserve short missing intervals without turning sender-suppressed silence into a backlog. */
     void concealGap(int packets, long nextRtp) {
         if (packets <= 0 || packets > 16) return;
+        // A non-blocking drain can leave earlier audio in the decoder. Insert silence
+        // immediately before the matching output, never ahead of those earlier samples.
+        if (outstanding > 0) {
+            if (pendingGaps.size() == QUEUE_MAX_FRAMES) pendingGaps.removeFirst();
+            pendingGaps.addLast(new Gap(packets, nextRtp));
+            return;
+        }
+        enqueueSilence(packets, nextRtp);
+    }
+
+    private void enqueueSilence(int packets, long nextRtp) {
         int count = Math.min(packets, Math.max(0, pcmQueue.remainingCapacity() - 1));
         if (count == 0) return;
         for (int before = count; before > 0; before--) {

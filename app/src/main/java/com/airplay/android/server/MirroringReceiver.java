@@ -132,8 +132,10 @@ public class MirroringReceiver implements Runnable {
                     airPlay.decryptVideo(payload);
                     processVideo(payload, senderUs);
                 } else if (payloadType == 1) {
+                    // A size announcement activates the UI and media locks. Validate first.
+                    byte[] params = parseSpsPps(payload);
                     processVideoSize(header);
-                    processSPSPPS(payload);
+                    if (!stopping) callback.onSpsPps(params);
                 }
                 lastActivity = System.nanoTime();
             }
@@ -202,7 +204,7 @@ public class MirroringReceiver implements Runnable {
         Log.i(TAG, "Video size from header: source=" + (int) header.getFloat(40) + "x" + (int) header.getFloat(44)
                 + ", encoded=" + encodedWidth + "x" + encodedHeight);
 
-        if (isPlausibleSize(width, height)) {
+        if (!stopping && isPlausibleSize(width, height)) {
             callback.onVideoFormat(width, height);
         }
     }
@@ -215,7 +217,7 @@ public class MirroringReceiver implements Runnable {
         if (!convertToAnnexB(payload)) {
             throw new IllegalArgumentException("Malformed H.264 access unit");
         }
-        callback.onVideo(payload, senderUs);
+        if (!stopping) callback.onVideo(payload, senderUs);
     }
 
     /** Converts length-prefixed NAL units in place, rejecting every truncated/overflowing length. */
@@ -234,8 +236,8 @@ public class MirroringReceiver implements Runnable {
         return true;
     }
 
-    private void processSPSPPS(byte[] payload) {
-        if (payload.length < 10) return;
+    private static byte[] parseSpsPps(byte[] payload) {
+        if (payload.length < 13) throw new IllegalArgumentException("Truncated AVC configuration");
 
         ByteBuffer buf = ByteBuffer.wrap(payload);
         buf.position(6); // Skip 6 bytes
@@ -261,6 +263,6 @@ public class MirroringReceiver implements Runnable {
         System.arraycopy(pps, 0, spsPps, 8 + sps.length, pps.length);
 
         Log.i(TAG, "SPS/PPS: sps=" + sps.length + " pps=" + pps.length);
-        callback.onSpsPps(spsPps);
+        return spsPps;
     }
 }

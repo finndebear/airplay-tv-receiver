@@ -98,7 +98,9 @@ public class AudioControlServer implements Runnable {
 
     /** Converts an NTP timestamp onto the same origin the mirroring headers use. */
     static long ntpToMicros(long ntp) {
-        long seconds = ((ntp >>> 32) & 0xFFFFFFFFL) - SECONDS_1900_TO_1970;
+        // The RAOP seconds field wraps in 2036. Keep subtraction in the same
+        // unsigned 32-bit domain as the mirroring header's Unix seconds.
+        long seconds = ((ntp >>> 32) - SECONDS_1900_TO_1970) & 0xFFFFFFFFL;
         long fraction = ntp & 0xFFFFFFFFL;
         return seconds * 1_000_000L + fraction * 1_000_000L / 0x1_0000_0000L;
     }
