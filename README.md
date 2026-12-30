@@ -1,11 +1,17 @@
-# AirPlay Receiver for Android TV
+# Airel · AirPlay receiver for Android TV
 
-A local receiver for Android TV, Google TV and Fire TV, Android 8.0 or later. Each device displays **one session**. Other senders receive a busy response until the active AirPlay connection ends.
+Mirror a Mac, iPhone or iPad to an Android TV, Google TV or Fire TV running Android 8.0 or later. A single sender owns the picture and sound. Another sender gets a busy response until the active session ends.
+
+[Connect a sender](#setup) · [Run a debug build](#development) · [Build a signed APK](#release-builds) · [Diagnose playback](#diagnostics)
+
+The [Android project](app/build.gradle) declares **1.6.0** (version code **8**). This is the source version. Check the version on the APK when installing a prebuilt package.
+
+## Playback modes
 
 | Feature | Behavior |
 | --- | --- |
 | Discovery | Bonjour `_airplay._tcp:7000` and `_raop._tcp:5000`. The control channel negotiates an available video port if 7000 is occupied. |
-| AirPlay video | H.264 via MediaCodec and SurfaceView, up to 1920 × 1080 at 60 fps. Hardware decoding is preferred. The sender selects the actual rate. Fullscreen with black #000000 letterboxing. |
+| AirPlay video | H.264 via MediaCodec and SurfaceView, up to 1920 × 1080 at 60 fps. Hardware decoding is preferred. The sender selects the actual rate. Fullscreen with black letterboxing. |
 | AirPlay audio | AAC-ELD over UDP, 480 samples per packet. Stereo at 44.1 or 48 kHz, mono at 16, 24, 44.1 or 48 kHz. MediaCodec decodes to 16-bit PCM for AudioTrack. |
 | Interactive mode | Minimum delay is on by default. Video never waits for the audio clock. Sound can follow the image on TVs with a slow output path. |
 | Movie mode | Disable Minimum delay to schedule video against the measured AudioTrack clock. Fine-tune the offset by ±500 ms. |
@@ -15,19 +21,22 @@ A local receiver for Android TV, Google TV and Fire TV, Android 8.0 or later. Ea
 
 ## Setup
 
-Install the [signed APK](#release-builds) with `adb -s "$serial" install -r "$apk"` after setting `serial` to the chosen ADB device and `apk` to the file path. Open the app and grant local network access on Android 17. Connect the sender and receiver to the same LAN with multicast enabled. Select the receiver in Screen Mirroring. A foreground service maintains discovery in the background. Enable notifications to open the player from an alert when automatic launch is unavailable. Drawing over other apps is optional. Settings lets you enable startup after boot. A manual stop persists across restarts.
+1. Install a signed build on the TV. With Platform-Tools, select the receiver in `adb devices -l`, set `serial` and `apk`, then run `adb -s "$serial" install -r "$apk"`.
+2. Connect both devices to the same local network. Bonjour needs multicast. On Android 17 grant local network access when prompted.
+3. Open Airel, choose a recognizable receiver name and start reception. On the sending device, open **Control Center → Screen Mirroring** and select that name.
+4. For a desktop or game, leave **Minimum delay** enabled. For a film, turn it off and adjust the audio offset while watching speech.
 
-Optional sender approval is off by default. The app remembers the verified sender identity. Approval is separate from AirPlay PIN/SRP. Reconnect after approval. Revoke entries under Trusted devices. If the receiver identity is unreadable, reset it explicitly in Settings and pair again.
+The foreground service keeps discovery running in the background. Notifications let you return to the receiver when Android blocks automatic launch. Drawing over other apps is optional. Startup after boot is configurable. If you stopped reception manually, start it again in the app.
 
-## По-русски
+### Connection problems
 
-В форке `stpork` разработка и проверка идут в `develop`. После приёмки изменения попадают в `main`, откуда выпускаются релизы. [Инструкция для Codex и разработчиков](AGENTS.md) описывает настройку после клонирования, подключение оригинала и порядок проверок.
-
-Приёмник показывает одну сессию AirPlay. Подключите телевизор и Mac, iPhone или iPad к одной локальной сети. На Android 17 разрешите доступ к локальной сети. Откройте ресивер и выберите его в «Повторе экрана». Картинка сохраняет пропорции, поля полностью чёрные, меню скрывается автоматически.
-
-Для работы с курсором оставьте включённой минимальную задержку. Видео H.264 до 1080p60 сразу поступает на экран, звук AAC-ELD может отставать. Для фильмов выключите этот режим и при необходимости отрегулируйте синхронизацию. Выбор HiDPI на Mac меняет рабочий стол. Поток остаётся в пределах 1080p.
-
-Один APK подходит для всех поддерживаемых архитектур. В настройках можно изменить имя, выбрать запуск при включении телевизора, разрешить уведомления и отозвать доверие к устройствам. После ручной остановки включите приём кнопкой запуска.
+| Symptom | What to check |
+| --- | --- |
+| The TV is missing from Screen Mirroring | Check local network permission, multicast and whether the receiver was stopped. Guest Wi-Fi can separate clients. |
+| A second sender gets a busy response | End the first sender's session before reconnecting. |
+| The TV asks for approval | Approve the sender and reconnect. Optional sender approval is off by default and separate from AirPlay PIN pairing. Revoke a sender under **Trusted devices**. |
+| The receiver cannot read its identity | Use the explicit identity reset in Settings, then pair again. |
+| Sound lags while mirroring the desktop | Minimum delay prioritizes video. Try movie mode before adjusting the offset. |
 
 ## Development
 
@@ -38,10 +47,19 @@ git clone --branch develop https://github.com/stpork/airplay-tv-receiver.git
 cd airplay-tv-receiver
 ```
 
+With JDK 21, the Android SDK and Python available, start with a build that needs neither a TV nor release credentials.
+
+```sh
+./gradlew testDebugUnitTest
+./run.sh debug build
+```
+
+The debug package uses `com.airplay.android.dev`. It can coexist with the regular `com.airplay.android` package. Stop the other receiver before testing discovery on the same TV.
+
 ## Build and run
 
 The checkout includes the shared [mobile CLI](scripts/mobile_runner.py). Use
-the prerequisites below, `./run.sh help` for syntax and `./run.sh devices`
+the [SDK prerequisites](#release-builds), `./run.sh help` for syntax and `./run.sh devices`
 to list devices. Airel targets Android only. Every APK is portable across
 supported CPU architectures. The optional benchmark stays separate.
 
@@ -101,6 +119,8 @@ the production logging policy and supports unsigned inspection on a clean clone.
 Keep the license inventory with your private build artifacts.
 
 ## Diagnostics
+
+For the signed package use the service below. For debug, use `com.airplay.android.dev/com.airplay.android.AirPlayService` instead.
 
 ```sh
 adb devices -l

@@ -1,38 +1,24 @@
-# AirPlay Receiver for Android TV
+# Airel receiver engineering guide
 
-Read this file first. The checkout contains the build, tests and instructions. No previous chat, private Codex setup, signing keys or TV is required for a normal code change.
+Start with `git status -sb`, `git branch -vv` and the current diff. A normal code change needs neither a signing key nor access to a TV. Use the Gradle wrapper and the existing Android SDK. Follow the [build requirements](README.md#release-builds).
 
-## First session
+## Identify the checkout
 
-1. Inspect the checkout before editing. Preserve uncommitted changes and local commits. Use the existing working branch if the user explicitly requested one.
+The local folder may be named `airel`. Its GitHub repository is [stpork/airplay-tv-receiver](https://github.com/stpork/airplay-tv-receiver). Routine work targets `develop`. Preserve the owner's changes and keep `main` for accepted revisions. Feature branches use `feature/`.
 
-   ```sh
-   git status -sb
-   git remote -v
-   git branch -vv
-   ```
+Before a requested integration, compare `git remote -v` and `git remote get-url --push --all origin`. The fork's `master` tracks [alexqem/airplay-tv-receiver](https://github.com/alexqem/airplay-tv-receiver) on `upstream/main`. The mirror is `finndebear/airplay-tv-receiver`. Never push to upstream. Do not modify remotes or branch tracking as a side effect of setup.
 
-2. Check both fetch and push URLs. HTTPS and SSH are fine. Resolve unexpected owners before changing remotes or pushing.
+## Reproduce the failure at the right boundary
 
-   | Remote | GitHub repository | Role |
-   | --- | --- | --- |
-   | `origin` | [stpork/airplay-tv-receiver](https://github.com/stpork/airplay-tv-receiver) | Fork. Default branch and development on `develop`. Releases on `main`. |
-   | `upstream` | [alexqem/airplay-tv-receiver](https://github.com/alexqem/airplay-tv-receiver) | Original project. Read from `main`. Never push here. |
+| Symptom | First distinction | Smallest useful check |
+| --- | --- | --- |
+| No receiver after standby | Discovery restart vs. session teardown | `ReceiverManagerTest`, `AirPlayServerStandbyTest` |
+| Second sender takes over | Pending approval vs. current controller | `SessionLifecycleTest`, `RtspSetupTest` |
+| Blank picture after HOME | Surface replacement vs. decoder restart | `BackgroundAudioTest`, `VideoLatencyTest` |
+| Audio repeats or drifts | Packet order, flush generation, output clock | `AudioGapTest`, `AudioFlushTest`, `NtpTimestampTest` |
+| Wrong device or package | Selector resolution vs. install command | `python3 -B -m unittest discover -s scripts` |
 
-3. On a fresh clone of the fork, run these commands from the repository root. They set defaults for this checkout only. Add the original remote only if missing.
-
-   ```sh
-   git remote get-url upstream >/dev/null 2>&1 || git remote add upstream https://github.com/alexqem/airplay-tv-receiver.git
-   git config --local remote.pushDefault origin
-   git config --local push.default simple
-   git fetch origin --prune
-   git switch develop
-   git branch --set-upstream-to=origin/develop develop
-   git merge --ff-only origin/develop
-   git status -sb
-   ```
-
-   Expect `develop...origin/develop`. On an existing checkout, inspect divergence with `git log --left-right --oneline origin/develop...HEAD` before reconciling changes. Avoid hard resets and force pushes.
+For documentation-only changes, check names against `app/build.gradle`, `./run.sh help` and the CI workflow. Do not increment the version to make the prose match.
 
 ## Find the relevant code
 
@@ -49,7 +35,7 @@ The application lives in [app/src/main](app/src/main). Java classes below are in
 | Device selection, local builds, APK checks | [run.sh](run.sh), [mobile_runner.py](scripts/mobile_runner.py), [build.sh](scripts/build.sh), [check.sh](scripts/check.sh) |
 | Startup measurements | `-PmeasureStartup` in [settings.gradle](settings.gradle) and [app/build.gradle](app/build.gradle), [FrameBenchmarkActivity](app/src/benchmark/), [StartupBenchmark](macrobenchmark/src/main/), [ART profile](app/src/main/baseline-prof.txt) |
 
-Keep the receiver AirPlay-only. One control connection owns the screen and sound. Preserve Bonjour discovery, black letterboxing, D-pad controls, hardware H.264 on SurfaceView and AAC-ELD through AudioTrack. The advertised maximum is 1080p60. In Minimum delay mode video must never wait for audio. Keep release logging at warning/error level or quieter for distribution. The diagnostic `./run.sh release` explicitly enables INFO with `-PairelInfo=true`. Direct Gradle release and wrapper production use [production.pro](app/production.pro). Keep the optional [startup benchmark](README.md#startup-benchmark) out of production.
+Keep the receiver AirPlay-only. One control connection owns the screen and sound. Preserve Bonjour discovery, black letterboxing, D-pad controls, hardware H.264 on SurfaceView and AAC-ELD through AudioTrack. The advertised maximum is 1080p60. In Minimum delay mode video must never wait for audio. Production strips application logging. The diagnostic `./run.sh release` explicitly enables INFO with `-PairelInfo=true`. Direct Gradle release and wrapper production use [production.pro](app/production.pro). Keep the optional [startup benchmark](README.md#startup-benchmark) out of production.
 
 ### Ownership and recovery
 
@@ -75,12 +61,12 @@ For receiver changes, check busy responses, disconnect, reconnect, HOME and resu
 
 Run `python3 -B -m unittest discover -s scripts` from the root for launcher changes. The Android-only wrapper builds a portable APK. Preserve the selected device across the build and never uninstall on failed upgrade. Keep `receiverDependencies` and the checked APK together when validating the license inventory.
 
-When ownership, variants or checks change, reconcile these rules with the source and tests. The local [review state](docs/review/STATE.md) and [decision history](docs/review/HISTORY.md) record measured results and remaining device checks when available.
+When ownership, variants or checks change, reconcile these rules with the source and tests. If present locally, `docs/review/STATE.md` and `docs/review/HISTORY.md` record measurements and outstanding device checks. A clean checkout must work without them.
 
 ## Integrate and deliver
 
-- Implement, test and commit on `develop`. Stage specific files and inspect `git diff --cached` and `git diff --cached --check`. Keep credentials, signing files, local Codex state, device addresses, APKs, R8 mappings, reports and captures outside Git.
+- Work on `develop` unless directed otherwise. Commit only when requested. Stage specific files and inspect `git diff --cached` and `git diff --cached --check`. Keep credentials, signing files, local Codex state, device addresses, APKs, R8 mappings, reports and captures outside Git.
 - When asked to integrate the original project, fetch `upstream`, review `git log --left-right --oneline develop...upstream/main`, then merge `upstream/main` into `develop`. Preserve the AirPlay-only scope, recheck both audio and video and review the resulting diff.
-- When asked to push, use `git push origin develop`. For a PR within the fork, specify `--repo stpork/airplay-tv-receiver` explicitly. Present the tested commit hash for acceptance.
+- For an authorized push, send `develop` to `origin` first. Check configured push URLs before updating `backup` and verify both heads. For a PR within the fork, specify `--repo stpork/airplay-tv-receiver` explicitly. Present the tested commit hash for acceptance.
 - Keep `main` unchanged until the owner accepts a specific revision. CI success alone does not grant acceptance. If `origin/main` has diverged, integrate it in `develop`, retest and confirm the revised commit before promotion. Promote only the accepted revision to `origin/main`.
 - Test builds are allowed on `develop`. Only tag, sign for distribution or publish on request from the accepted commit on `main`. Verify `origin/main`, version code, version name, signing and [license inventory](THIRD_PARTY_NOTICES.md) first.
